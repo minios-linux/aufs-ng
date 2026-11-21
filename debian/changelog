@@ -1,10 +1,10 @@
-aufs-ng (0~git20261120.931e50b-0minios1) UNRELEASED; urgency=medium
+aufs-ng (0~git20261120.931e50b-0minios1) unstable; urgency=medium
 
   * Sync with upstream 931e50b; use its branch validation and pinned-
     directory fixes. Keep only the Linux 6.12 API backport, applied by
     quilt when preparing the DKMS sources.
 
- -- crims0n <crims0n@minios.dev>  Sat, 21 Nov 2026 16:10:26 +0300
+ -- crims0n <crims0n@minios.dev>  Sat, 21 Nov 2026 18:47:01 +0300
 
 aufs-ng (0~git20260807.842ab15-1minios4) unstable; urgency=medium
 
