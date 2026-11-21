@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Dentry revalidation.  Branch add/remove updates the stack surgically
  * (dynlayer.c), so what can go stale is the relation to a branch edited
@@ -66,32 +66,6 @@ static int aufsng_attrs_valid(struct inode *inode, struct inode *real,
 	return 1;
 }
 
-static int aufsng_real_valid(struct dentry *dentry, unsigned int flags)
-{
-	if (!(dentry->d_flags & DCACHE_OP_REVALIDATE))
-		return 1;
-	return aufsng_lower_d_revalidate(dentry, flags);
-}
-
-static int aufsng_real_stack_valid(struct inode *inode, struct dentry *upper,
-				   struct aufsng_entry *oe, unsigned int flags)
-{
-	unsigned int i, numlower = oe ? oe->numlower : 0;
-	int valid;
-
-	if (upper) {
-		valid = aufsng_real_valid(upper, flags);
-		if (valid <= 0 || !d_is_dir(upper))
-			return valid;
-	}
-	for (i = 0; i < numlower; i++) {
-		valid = aufsng_real_valid(oe->lowerstack[i].dentry, flags);
-		if (valid <= 0 || !S_ISDIR(inode->i_mode))
-			return valid;
-	}
-	return 1;
-}
-
 /*
  * Does @upper carry @name in @dir's upper directory?  "The inode has an
  * upper" is per-INODE (hardlink siblings share it); revalidation needs
@@ -117,13 +91,32 @@ static bool aufsng_upper_carries_name(struct inode *dir, struct dentry *upper,
 	return same;
 }
 
+static int aufsng_lower_valid(struct inode *inode, unsigned int flags)
+{
+	struct aufsng_entry *oe;
+	struct dentry *lower;
+	int ret = 1;
+
+	rcu_read_lock();
+	oe = AUFSNG_I_E(inode);
+	if (oe && oe->numlower) {
+		lower = oe->lowerstack[0].dentry;
+		if (!aufsng_dentry_alive(lower))
+			ret = 0;
+		else if (aufsng_attrs_valid(inode, d_inode(lower), flags) < 0)
+			ret = -ECHILD;
+	}
+	rcu_read_unlock();
+	return ret;
+}
+
 static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
-			      struct dentry *dentry, unsigned int flags)
+			      struct dentry *dentry, struct inode *inode,
+			      unsigned int flags)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(dentry->d_sb);
-	struct inode *inode = d_inode(dentry);
 	struct dentry *upper = aufsng_upperdentry(inode);
-	struct aufsng_entry *oe = AUFSNG_I_E(inode);
+	struct aufsng_entry *oe;
 	struct aufsng_path origin = { NULL, NULL };
 	const struct cred *old_cred;
 	bool reval = aufsng_udba_reval(pfs);
@@ -135,10 +128,6 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 	int ret = 1;
 	int found;
 	int wh = 0;
-
-	ret = aufsng_real_stack_valid(inode, upper, oe, flags);
-	if (ret <= 0)
-		return ret;
 
 	/*
 	 * An out-of-band unlink/rename unhashes the pinned real dentry -
@@ -159,13 +148,10 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 		if (!dir || aufsng_upper_carries_name(dir, upper, name))
 			return aufsng_attrs_valid(inode, d_inode(upper), flags);
 	}
-	if (reval && !upper && oe && oe->numlower) {
-		struct dentry *lower = oe->lowerstack[0].dentry;
-
-		if (!aufsng_dentry_alive(lower))
-			return 0;
-		if (aufsng_attrs_valid(inode, d_inode(lower), flags) < 0)
-			return -ECHILD;
+	if (reval && !upper) {
+		ret = aufsng_lower_valid(inode, flags);
+		if (ret <= 0)
+			return ret;
 	}
 
 	/*
@@ -194,6 +180,7 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 
 	old_cred = override_creds(pfs->creator_cred);
 	percpu_down_read(&pfs->dyn_lock);
+	oe = AUFSNG_I_E(inode);
 
 	if (!stamp_hit && reval && pupper) {
 		this = aufsng_lookup_once(aufsng_upper_mnt(pfs), pupper, name,
@@ -284,15 +271,15 @@ static int aufsng_d_revalidate(struct inode *dir, const struct qstr *name,
 			    struct dentry *dentry, unsigned int flags)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(dentry->d_sb);
+	struct inode *inode;
 
 	/*
-	 * The union root is swapped in place on a branch change, but a local
-	 * backing filesystem may still require its own root revalidation.
+	 * The root is never stale: its entry is swapped in place on a
+	 * branch change.  udba=none trusts the cache out of band, as
+	 * AUFS; the union's own branch changes are still honored.
 	 */
 	if (unlikely(IS_ROOT(dentry)))
-		return aufsng_real_stack_valid(d_inode(dentry),
-					       aufsng_upperdentry(d_inode(dentry)),
-					       AUFSNG_I_E(d_inode(dentry)), flags);
+		return 1;
 
 	if (d_is_negative(dentry)) {
 		unsigned long stamp;
@@ -317,11 +304,12 @@ static int aufsng_d_revalidate(struct inode *dir, const struct qstr *name,
 		return 1;
 	}
 
-	return aufsng_positive_valid(dir, name, dentry, flags);
+	inode = d_inode_rcu(dentry);
+	if (!inode)
+		return flags & LOOKUP_RCU ? -ECHILD : 0;
+	return aufsng_positive_valid(dir, name, dentry, inode, flags);
 }
 
-AUFSNG_D_REVALIDATE_COMPAT(aufsng_d_revalidate)
-
 const struct dentry_operations aufsng_dentry_operations = {
-	.d_revalidate		= AUFSNG_D_REVALIDATE_FN(aufsng_d_revalidate),
+	.d_revalidate		= aufsng_d_revalidate,
 };

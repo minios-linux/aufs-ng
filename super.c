@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Superblock and module setup.  Registers filesystem type "aufs", so
  * real AUFS mount commands and "mount -t aufs" auto-loading both find
@@ -14,6 +14,7 @@
 #include <linux/statfs.h>
 #include <linux/seq_file.h>
 #include <linux/cred.h>
+#include <linux/fscrypt.h>
 #include "aufsng.h"
 
 MODULE_AUTHOR("aufs-ng contributors");
@@ -294,29 +295,50 @@ const struct super_operations aufsng_super_operations = {
 	.show_options	= aufsng_show_options,
 };
 
+static bool aufsng_is_nocase(struct dentry *dentry)
+{
+	return IS_CASEFOLDED(d_inode(dentry)) ||
+	       (!sb_has_encoding(dentry->d_sb) &&
+		(READ_ONCE(dentry->d_flags) & DCACHE_OP_COMPARE));
+}
+
+static bool aufsng_is_remote(struct dentry *dentry)
+{
+	unsigned int flags = READ_ONCE(dentry->d_flags);
+
+	if (flags & DCACHE_OP_WEAK_REVALIDATE)
+		return true;
+	if (!(flags & DCACHE_OP_REVALIDATE) ||
+	    !strcmp(dentry->d_sb->s_type->name, "fuseblk"))
+		return false;
+	return dentry->d_op->d_revalidate != fscrypt_d_revalidate;
+}
+
 /* branch validation, shared with dynlayer.c (no fs_context there) */
 int aufsng_check_layer(struct super_block *sb, const struct path *path,
 		    const char *name)
 {
-	struct dentry *dentry = path->dentry;
-	unsigned int flags = dentry->d_flags;
+	int err;
 
-	/*
-	 * As in AUFS 6.12, FS_REQUIRES_DEV distinguishes local block-backed
-	 * filesystems from remote filesystems.  Local filesystems may install
-	 * revalidation callbacks too; dcache.c delegates to those callbacks.
-	 */
 	if (!d_is_dir(path->dentry)) {
 		pr_err("aufs: %s is not a directory\n", name);
 		return -ENOTDIR;
 	}
-	if (flags & (DCACHE_NOKEY_NAME | DCACHE_OP_HASH | DCACHE_OP_COMPARE)) {
-		pr_err("aufs: %s uses unsupported custom name operations\n", name);
+	err = aufsng_check_key(path->dentry);
+	if (!err && (path->dentry->d_flags & DCACHE_NOKEY_NAME))
+		err = -ENOKEY;
+	if (err) {
+		pr_err("aufs: %s is encrypted and its key is not loaded\n",
+		       name);
+		return err;
+	}
+	if (aufsng_is_remote(path->dentry)) {
+		pr_err("aufs: %s is on a remote filesystem, not supported\n",
+		       name);
 		return -EINVAL;
 	}
-	if ((flags & (DCACHE_OP_REVALIDATE | DCACHE_OP_WEAK_REVALIDATE)) &&
-	    !(dentry->d_sb->s_type->fs_flags & FS_REQUIRES_DEV)) {
-		pr_err("aufs: %s is on a remote filesystem, not supported\n",
+	if (aufsng_is_nocase(path->dentry)) {
+		pr_err("aufs: %s uses case-insensitive names, not supported\n",
 		       name);
 		return -EINVAL;
 	}

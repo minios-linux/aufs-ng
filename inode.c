@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * aufs-ng inode operations: attribute and xattr passthrough to the
  * real object, with copy-up on the first modification.
@@ -13,7 +13,7 @@
 #include <linux/rcupdate.h>
 #include "aufsng.h"
 
-static int aufsng_getattr(struct mnt_idmap *idmap, const struct path *path,
+static int aufsng_getattr(AUFSNG_IDMAP *idmap, const struct path *path,
 		       struct kstat *stat, u32 request_mask,
 		       unsigned int flags)
 {
@@ -23,10 +23,11 @@ static int aufsng_getattr(struct mnt_idmap *idmap, const struct path *path,
 	struct path realpath;
 	int err;
 
-	aufsng_path_real(inode, &realpath);
+	aufsng_path_real_get(inode, &realpath);
 	old_cred = override_creds(pfs->creator_cred);
-	err = aufsng_vfs_getattr(&realpath, stat, request_mask, flags);
+	err = vfs_getattr(&realpath, stat, request_mask, flags);
 	revert_creds(old_cred);
+	aufsng_path_real_put(inode, &realpath);
 	if (err)
 		return err;
 
@@ -40,7 +41,7 @@ static int aufsng_getattr(struct mnt_idmap *idmap, const struct path *path,
 		struct aufsng_entry *oe;
 		unsigned int i;
 
-		/* RCU: the root's superseded entry is freed after a grace period */
+		/* RCU: a directory's superseded entry is freed after a grace period */
 		rcu_read_lock();
 		oe = AUFSNG_I_E(inode);
 		i = aufsng_upperdentry(inode) ? 0 : 1;
@@ -56,7 +57,7 @@ static int aufsng_getattr(struct mnt_idmap *idmap, const struct path *path,
 	return 0;
 }
 
-static int aufsng_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+static int aufsng_setattr(AUFSNG_IDMAP *idmap, struct dentry *dentry,
 		       struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);
@@ -142,10 +143,11 @@ static ssize_t aufsng_listxattr(struct dentry *dentry, char *list, size_t size)
 	char *from, *to, *end;
 	ssize_t res;
 
-	aufsng_path_real(inode, &realpath);
+	aufsng_path_real_get(inode, &realpath);
 	old_cred = override_creds(pfs->creator_cred);
 	res = vfs_listxattr(realpath.dentry, list, size);
 	revert_creds(old_cred);
+	aufsng_path_real_put(inode, &realpath);
 	/* A size probe may over-report; the VFS expects an upper bound */
 	if (res <= 0 || !list)
 		return res;
@@ -175,21 +177,22 @@ static int aufsng_xattr_get(const struct xattr_handler *handler,
 	if (aufsng_is_private_xattr(name))
 		return -ENODATA;
 
-	aufsng_path_real(inode, &realpath);
+	aufsng_path_real_get(inode, &realpath);
 	old_cred = override_creds(pfs->creator_cred);
 	res = vfs_getxattr(mnt_idmap(realpath.mnt), realpath.dentry, name,
 			   buffer, size);
 	revert_creds(old_cred);
+	aufsng_path_real_put(inode, &realpath);
 	return res;
 }
 
 static int aufsng_xattr_set(const struct xattr_handler *handler,
-			 struct mnt_idmap *idmap, struct dentry *dentry,
+			 AUFSNG_IDMAP *idmap, struct dentry *dentry,
 			 struct inode *inode, const char *name,
 			 const void *value, size_t size, int flags)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
-	struct mnt_idmap *upper_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *upper_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	const struct cred *old_cred;
 	struct dentry *upper;
 	int err;
@@ -236,12 +239,10 @@ const struct xattr_handler * const aufsng_xattr_handlers[] = {
 	NULL,
 };
 
-AUFSNG_MKDIR_COMPAT(aufsng_mkdir)
-
 const struct inode_operations aufsng_dir_inode_operations = {
 	.lookup		= aufsng_lookup,
 	.create		= aufsng_create,
-	.mkdir		= AUFSNG_MKDIR_FN(aufsng_mkdir),
+	.mkdir		= aufsng_mkdir,
 	.mknod		= aufsng_mknod,
 	.symlink	= aufsng_symlink,
 	.link		= aufsng_link,

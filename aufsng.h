@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * aufs-ng - standalone union filesystem, semantically compatible with
  * AUFS: registers as filesystem type "aufs", takes AUFS's mount option
@@ -86,8 +86,7 @@ struct aufsng_path {
 	 * The branch mount as captured when the entry was built.
 	 * Lockless readers must use this copy, never layer->mnt: a
 	 * removal blanks that (and a later add may reuse the slot) while
-	 * a parked stack is still being dereferenced.  The park pins the
-	 * vfsmount, so this stays valid until the inode is evicted.
+	 * a superseded stack is still being dereferenced.
 	 */
 	struct vfsmount *mnt;
 };
@@ -290,6 +289,26 @@ static inline void aufsng_path_real(struct inode *inode, struct path *path)
 	path->dentry = upper;
 }
 
+static inline void aufsng_path_real_get(struct inode *inode,
+					struct path *path)
+{
+	if (!S_ISDIR(inode->i_mode)) {
+		aufsng_path_real(inode, path);
+		return;
+	}
+	rcu_read_lock();
+	aufsng_path_real(inode, path);
+	path_get(path);
+	rcu_read_unlock();
+}
+
+static inline void aufsng_path_real_put(struct inode *inode,
+					struct path *path)
+{
+	if (S_ISDIR(inode->i_mode))
+		path_put(path);
+}
+
 /* aufsng_path_real() owns the lockless upper/stack read protocol */
 static inline struct inode *aufsng_inode_real(struct inode *inode)
 {
@@ -334,8 +353,10 @@ static inline void aufsng_copyattr_from(struct inode *inode,
 
 static inline void aufsng_copyattr(struct inode *inode)
 {
-	struct inode *real = aufsng_inode_real(inode);
+	struct inode *real;
 
+	rcu_read_lock();
+	real = aufsng_inode_real(inode);
 	/*
 	 * No real object at all: the upper is gone and the stack is
 	 * empty.  Nothing to mirror, and the union inode's attributes
@@ -343,6 +364,7 @@ static inline void aufsng_copyattr(struct inode *inode)
 	 */
 	if (real)
 		aufsng_copyattr_from(inode, real);
+	rcu_read_unlock();
 }
 
 /*
@@ -512,6 +534,7 @@ const char *aufsng_get_link(struct dentry *dentry, struct inode *inode,
 int aufsng_check_whiteout(struct vfsmount *mnt, struct dentry *parent,
 		       const struct qstr *name);
 int aufsng_check_diropq(struct vfsmount *mnt, struct dentry *dir);
+int aufsng_check_key(struct dentry *dir);
 int aufsng_find_origin_ex(struct aufsng_entry *poe, const struct qstr *name,
 		       const struct aufsng_layer *skip_layer, umode_t mode,
 		       struct aufsng_path *out);
@@ -551,18 +574,18 @@ bool aufsng_has_origin(struct aufsng_fs *pfs, struct dentry *upper,
 		    const struct qstr *name);
 
 /* dir.c */
-int aufsng_create(struct mnt_idmap *idmap, struct inode *dir,
-	       struct dentry *dentry, umode_t mode, bool excl);
-struct dentry *aufsng_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+int aufsng_create(AUFSNG_IDMAP *idmap, struct inode *dir,
+	       struct dentry *dentry, umode_t mode AUFSNG_CREATE_EXCL);
+struct dentry *aufsng_mkdir(AUFSNG_IDMAP *idmap, struct inode *dir,
 			 struct dentry *dentry, umode_t mode);
-int aufsng_mknod(struct mnt_idmap *idmap, struct inode *dir,
+int aufsng_mknod(AUFSNG_IDMAP *idmap, struct inode *dir,
 	      struct dentry *dentry, umode_t mode, dev_t rdev);
-int aufsng_symlink(struct mnt_idmap *idmap, struct inode *dir,
+int aufsng_symlink(AUFSNG_IDMAP *idmap, struct inode *dir,
 		struct dentry *dentry, const char *link);
 int aufsng_link(struct dentry *old, struct inode *dir, struct dentry *new);
 int aufsng_unlink(struct inode *dir, struct dentry *dentry);
 int aufsng_rmdir(struct inode *dir, struct dentry *dentry);
-int aufsng_rename(struct mnt_idmap *idmap, struct inode *olddir,
+int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	       struct dentry *old, struct inode *newdir,
 	       struct dentry *new, unsigned int flags);
 int aufsng_remove_object(struct aufsng_fs *pfs, struct dentry *upperdir,

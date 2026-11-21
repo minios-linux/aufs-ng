@@ -14,7 +14,7 @@ guest_main() {
 	mknod /dev/null c 1 3 2>/dev/null
 	$M tmpfs tmpfs /mnt
 
-	N=0; TOTAL=134; PASS=0; FAIL=0
+	N=0; TOTAL=142; PASS=0; FAIL=0
 	ok()  { N=$((N+1)); PASS=$((PASS+1))
 		printf '%d/%d - %s... \033[1;32mPASSED\033[0m\n' "$N" "$TOTAL" "$1"; }
 	bad() { N=$((N+1)); FAIL=$((FAIL+1))
@@ -22,6 +22,12 @@ guest_main() {
 		echo "TEST-FAIL: $1"; }
 	check() { local desc="$1"; shift
 		if "$@" >/dev/null 2>&1; then ok "$desc"; else bad "$desc"; fi; }
+	wait_file() { local i
+		for i in $(seq 1 250); do
+			[ -e "$1" ] && return 0
+			kill -0 "$2" 2>/dev/null || return 1
+			sleep .02
+		done; return 1; }
 	checkfail() { local desc="$1"; shift
 		if "$@" >/dev/null 2>&1; then bad "$desc"; else ok "$desc"; fi; }
 
@@ -299,6 +305,18 @@ guest_main() {
 		$M aufs aufs $U2 "br:$W=rw:$L1=ro:$L1/dir=ro"
 	checkfail "duplicate branch rejected at mount" \
 		$M aufs aufs $U2 "br:$W=rw:$L1=ro:$L1=ro"
+	CI=/mnt/ci; mkdir -p $CI
+	$M tmpfs tmpfs $CI casefold
+	mkdir $CI/fold $CI/plain
+	chattr +F $CI/fold 2>/dev/null
+	echo folded > $CI/fold/Mixed
+	grep -qs folded $CI/fold/mixed || bad "precondition: casefold folder"
+	checkfail "case-insensitive folder rejected as a branch" \
+		$M aufs aufs $U2 "br:$CI/fold=rw"
+	check "plain folder of a casefold filesystem accepted as a branch" \
+		$M aufs aufs $U2 "br:$CI/plain=rw"
+	while $M -u $U2 2>/dev/null; do :; done
+	$M -u $CI
 	checkfail "add=2: rejected on remount" \
 		$M aufs aufs $U "add=2:$L3=rr" 32
 	check "union unharmed by rejected options" grep -q l1-file $U/dir/file
@@ -767,12 +785,10 @@ for e in os.scandir(sys.argv[1]):
 	# inotify holds only the union inode, not its dentry.  Drop the
 	# dentry before an add so the old generation cannot be spliced to
 	# the new branch; a fresh lookup after the add then creates a second
-	# generation.  Removal makes both converge on L1/watchdir.  This is
-	# what desktop application monitors do to /usr/share/applications.
+	# generation.  Removal makes both converge on L1/watchdir.
 	mkdir -p $L1/watchdir $L3/watchdir
 	echo base > $L1/watchdir/base
 	echo added > $L3/watchdir/added
-	watch1=/tmp/aufsng-watch1.$$; watch2=/tmp/aufsng-watch2.$$
 	ready1=/tmp/aufsng-ready1.$$; ready2=/tmp/aufsng-ready2.$$
 	python3 -c 'import ctypes,os,sys,time
 libc=ctypes.CDLL(None, use_errno=True)
@@ -782,8 +798,7 @@ wd=libc.inotify_add_watch(fd, os.fsencode(sys.argv[1]), 0xfff)
 if wd < 0: raise OSError(ctypes.get_errno(), "inotify_add_watch")
 open(sys.argv[2], "w").close()
 time.sleep(60)' "$U/watchdir" "$ready1" & watch1=$!
-	for _ in $(seq 1 50); do [ -e "$ready1" ] && break; sleep .02; done
-	[ -e "$ready1" ] || bad "precondition: first inotify watch did not start"
+	wait_file "$ready1" "$watch1" || bad "precondition: first inotify watch did not start"
 	ino_before=$(stat -c %i $U/watchdir)
 	drop_caches
 	$M aufs aufs $U "add=1:$L3=rr" 32 || bad "remount add (inotify dir generations)"
@@ -799,22 +814,74 @@ wd=libc.inotify_add_watch(fd, os.fsencode(sys.argv[1]), 0xfff)
 if wd < 0: raise OSError(ctypes.get_errno(), "inotify_add_watch")
 open(sys.argv[2], "w").close()
 time.sleep(60)' "$U/watchdir" "$ready2" & watch2=$!
-	for _ in $(seq 1 50); do [ -e "$ready2" ] && break; sleep .02; done
-	[ -e "$ready2" ] || bad "precondition: second inotify watch did not start"
+	wait_file "$ready2" "$watch2" || bad "precondition: second inotify watch did not start"
 	$M aufs aufs $U "del=$L3" 32 \
 		&& ok "removal succeeds with two inotify-pinned directory generations" \
 		|| bad "removal succeeds with two inotify-pinned directory generations"
 	check "surviving lower directory remains visible after removal" grep -q base $U/watchdir/base
 	checkfail "removed branch content disappears from the merged directory" test -e $U/watchdir/added
 	[ "$(stat -c %i $U/watchdir)" = "$ino_before" ] \
-		&& ok "directory identity returns to the surviving lower generation" \
-		|| bad "directory identity returns to the surviving lower generation"
+		&& ok "inode number returns to the surviving lower's" \
+		|| bad "inode number returns to the surviving lower's"
 	kill -0 "$watch1" 2>/dev/null && kill -0 "$watch2" 2>/dev/null \
 		&& ok "both inotify users remain alive across branch removal" \
 		|| bad "both inotify users remain alive across branch removal"
 	kill "$watch1" "$watch2" 2>/dev/null; wait "$watch1" "$watch2" 2>/dev/null
 	rm -f "$ready1" "$ready2"
 	rm -rf $L1/watchdir $L3/watchdir
+
+	echo "=== 35. a deleted-but-pinned directory stays deleted across branch removal ==="
+	mkdir -p $L1/gonedir $L3/gonedir
+	$M aufs aufs $U "add=1:$L3=rr" 32 || bad "remount add (deleted pinned dir)"
+	exec 8<$U/gonedir
+	rmdir $U/gonedir || bad "precondition: rmdir of the pinned merged directory"
+	$M aufs aufs $U "del=$L3" 32 \
+		&& ok "removal succeeds with a deleted-but-pinned directory" \
+		|| bad "removal succeeds with a deleted-but-pinned directory"
+	checkfail "the deleted name stays gone from the union" test -e $U/gonedir
+	$M aufs aufs $U "del=$L1" 32 \
+		&& ok "the last provider of a deleted pinned directory can go too" \
+		|| bad "the last provider of a deleted pinned directory can go too"
+	checkfail "the deleted directory was not copied up to the rw branch" \
+		test -e $W/gonedir
+	exec 8<&-
+	$M aufs aufs $U "add=1:$L1=ro" 32 || bad "remount add (restore L1)"
+	rm -f $W/.wh.gonedir
+	rm -rf $L1/gonedir $L3/gonedir
+
+	echo "=== 36. a removed branch is released while a merged directory stays in use ==="
+	L4=/mnt/l4; mkdir -p $L4; $M tmpfs tmpfs $L4
+	mkdir -p $L4/dir; echo l4 > $L4/dir/l4file; : > $L4/marker
+	ready=/tmp/aufsng-ready4.$$; gone=/tmp/aufsng-gone4.$$; pinned=/tmp/aufsng-pin4.$$
+	python3 -c 'import ctypes,os,struct,sys
+libc=ctypes.CDLL(None, use_errno=True)
+fd=libc.inotify_init1(os.O_CLOEXEC)
+if fd < 0: raise OSError(ctypes.get_errno(), "inotify_init1")
+if libc.inotify_add_watch(fd, os.fsencode(sys.argv[1]), 0xfff) < 0:
+    raise OSError(ctypes.get_errno(), "inotify_add_watch")
+open(sys.argv[2], "w").close()
+while True:
+    b=os.read(fd, 4096); o=0
+    while o < len(b):
+        wd,mask,ck,ln=struct.unpack_from("iIII", b, o); o+=16+ln
+        if mask & 0x2000:
+            open(sys.argv[3], "w").close(); sys.exit(0)' "$L4/marker" "$ready" "$gone" & watch4=$!
+	wait_file "$ready" "$watch4" || bad "precondition: branch unmount watch did not start"
+	( cd $U/dir && : > "$pinned" && exec sleep 60 ) & pin4=$!
+	wait_file "$pinned" "$pin4" || bad "precondition: a cwd pins the merged directory"
+	$M aufs aufs $U "add=1:$L4=rr" 32 || bad "remount add (in-use directory)"
+	grep -q l4 $U/dir/l4file || bad "precondition: added branch visible in the in-use directory"
+	if $M aufs aufs $U "del=$L4" 32; then
+		$M -u $L4
+		wait_file "$gone" "$watch4" \
+			&& ok "the removed branch shuts down while its merged directory stays in use" \
+			|| bad "the removed branch shuts down while its merged directory stays in use"
+	else
+		bad "the removed branch shuts down while its merged directory stays in use"
+	fi
+	check "the in-use directory keeps its surviving content" grep -q l1-file $U/dir/file
+	kill "$pin4" "$watch4" 2>/dev/null; wait "$pin4" "$watch4" 2>/dev/null
+	rm -f "$ready" "$gone" "$pinned"
 
 	# A miscount here means a check was added/removed without updating
 	# TOTAL - fail loudly so the "N/TOTAL" numbering stays honest.
@@ -1035,12 +1102,13 @@ host_main() {
 	# without it the tmpfs branches cannot hold the copy-up marker and
 	# the identity checks fail for a reason that is not aufs-ng's.
 	"$KDIR/scripts/config" --file "$KDIR/.config" \
-		--enable TMPFS_XATTR || exit
-	for t in python3 getfattr setfattr truncate fallocate; do
+		--enable TMPFS_XATTR \
+		--enable UNICODE || exit
+	for t in python3 getfattr setfattr truncate fallocate chattr; do
 		command -v "$t" >/dev/null && continue
 		echo "run-tests: the guest runs on this host's root (hostfs) and" >&2
 		echo "run-tests: needs $t for some checks." >&2
-		echo "run-tests: install python3, attr and util-linux." >&2
+		echo "run-tests: install python3, attr, util-linux and e2fsprogs." >&2
 		exit 1
 	done
 	make -C "$KDIR" ARCH=um olddefconfig >/dev/null || exit

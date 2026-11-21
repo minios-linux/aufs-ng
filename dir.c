@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Directory mutations.  All of them happen in branch 0 with the
  * mounter's capabilities but the caller's fsuid/fsgid, after copying
@@ -49,7 +49,7 @@ static const struct cred *aufsng_override_create_creds(struct aufsng_fs *pfs,
 static int aufsng_create_marker(struct aufsng_fs *pfs, struct dentry *upperdir,
 			     struct qstr *wh)
 {
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	struct dentry *slot;
 	int err;
 
@@ -60,7 +60,7 @@ static int aufsng_create_marker(struct aufsng_fs *pfs, struct dentry *upperdir,
 		end_dirop(slot);
 		return 0;	/* already marked */
 	}
-	err = aufsng_vfs_create(idmap, slot, S_IFREG | AUFSNG_WH_MODE);
+	err = vfs_create(idmap, slot, S_IFREG | AUFSNG_WH_MODE, NULL);
 	end_dirop(slot);
 	return err;
 }
@@ -93,7 +93,7 @@ static int aufsng_remove_whiteout(struct aufsng_fs *pfs,
 			       struct dentry *upperdir,
 			       const struct qstr *name)
 {
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	char buf[NAME_MAX + 1];
 	struct qstr wh;
 	struct dentry *slot;
@@ -142,7 +142,7 @@ static int aufsng_do_remove_object(struct aufsng_fs *pfs,
 				struct dentry *upperdir,
 				const struct qstr *name, bool is_dir)
 {
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	struct qstr q = QSTR_LEN(name->name, name->len);
 	struct dentry *slot;
 	int err;
@@ -153,7 +153,7 @@ static int aufsng_do_remove_object(struct aufsng_fs *pfs,
 	if (is_dir) {
 		err = aufsng_clear_whiteouts(pfs, slot);
 		if (!err)
-			err = aufsng_vfs_rmdir(idmap, d_inode(upperdir), slot);
+			err = vfs_rmdir(idmap, d_inode(upperdir), slot, NULL);
 	} else {
 		err = vfs_unlink(idmap, d_inode(upperdir), slot, NULL);
 	}
@@ -195,11 +195,13 @@ static int aufsng_branch_rename(struct aufsng_fs *pfs,
 	struct qstr dstq = QSTR_LEN(dst->name, dst->len);
 	int err;
 
-	err = aufsng_start_renaming(&rd, mnt_idmap(aufsng_upper_mnt(pfs)),
-				    src_parent, dst_parent, 0, &srcq, &dstq);
+	rd.mnt_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	rd.old_parent = src_parent;
+	rd.new_parent = dst_parent;
+	err = start_renaming(&rd, 0, &srcq, &dstq);
 	if (!err) {
 		err = vfs_rename(&rd);
-		aufsng_end_renaming(&rd, src_parent, dst_parent);
+		end_renaming(&rd);
 	}
 	return err;
 }
@@ -287,7 +289,7 @@ static int aufsng_create_object(struct dentry *dentry,
 	struct dentry *parent = dentry->d_parent;
 	struct inode *dir = d_inode(parent);
 	struct aufsng_fs *pfs = AUFSNG_FS(dentry->d_sb);
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	const struct cred *old_cred;
 	struct cred *create_cred = NULL;
 	struct dentry *pupper, *slot, *upper, *made;
@@ -354,10 +356,10 @@ static int aufsng_create_object(struct dentry *dentry,
 
 	switch (a->mode & S_IFMT) {
 	case S_IFREG:
-		err = aufsng_vfs_create(idmap, slot, a->mode);
+		err = vfs_create(idmap, slot, a->mode, NULL);
 		break;
 	case S_IFDIR:
-		made = aufsng_vfs_mkdir(idmap, d_inode(pupper), slot, a->mode);
+		made = vfs_mkdir(idmap, d_inode(pupper), slot, a->mode, NULL);
 		if (IS_ERR(made)) {
 			/* vfs_mkdir consumed the dentry and the lock */
 			err = PTR_ERR(made);
@@ -367,11 +369,12 @@ static int aufsng_create_object(struct dentry *dentry,
 		err = 0;
 		break;
 	case S_IFLNK:
-		err = aufsng_vfs_symlink(idmap, d_inode(pupper), slot, a->link);
+		err = vfs_symlink(idmap, d_inode(pupper), slot, a->link,
+				  NULL);
 		break;
 	default:
-		err = aufsng_vfs_mknod(idmap, d_inode(pupper), slot, a->mode,
-				       a->rdev);
+		err = vfs_mknod(idmap, d_inode(pupper), slot, a->mode,
+				a->rdev, NULL);
 		break;
 	}
 	if (err) {
@@ -427,15 +430,15 @@ out_write:
 	return err;
 }
 
-int aufsng_create(struct mnt_idmap *idmap, struct inode *dir,
-	       struct dentry *dentry, umode_t mode, bool excl)
+int aufsng_create(AUFSNG_IDMAP *idmap, struct inode *dir,
+	       struct dentry *dentry, umode_t mode AUFSNG_CREATE_EXCL)
 {
 	struct aufsng_create_args a = { .mode = (mode & 07777) | S_IFREG };
 
 	return aufsng_create_object(dentry, &a);
 }
 
-struct dentry *aufsng_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+struct dentry *aufsng_mkdir(AUFSNG_IDMAP *idmap, struct inode *dir,
 			 struct dentry *dentry, umode_t mode)
 {
 	struct aufsng_create_args a = { .mode = (mode & 07777) | S_IFDIR };
@@ -445,7 +448,7 @@ struct dentry *aufsng_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 	return err ? ERR_PTR(err) : NULL;
 }
 
-int aufsng_mknod(struct mnt_idmap *idmap, struct inode *dir,
+int aufsng_mknod(AUFSNG_IDMAP *idmap, struct inode *dir,
 	      struct dentry *dentry, umode_t mode, dev_t rdev)
 {
 	struct aufsng_create_args a = { .mode = mode, .rdev = rdev };
@@ -453,7 +456,7 @@ int aufsng_mknod(struct mnt_idmap *idmap, struct inode *dir,
 	return aufsng_create_object(dentry, &a);
 }
 
-int aufsng_symlink(struct mnt_idmap *idmap, struct inode *dir,
+int aufsng_symlink(AUFSNG_IDMAP *idmap, struct inode *dir,
 		struct dentry *dentry, const char *link)
 {
 	struct aufsng_create_args a = { .mode = S_IFLNK | 0777, .link = link };
@@ -470,7 +473,7 @@ int aufsng_link(struct dentry *old, struct inode *dir, struct dentry *new)
 {
 	struct dentry *parent = new->d_parent;
 	struct aufsng_fs *pfs = AUFSNG_FS(old->d_sb);
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	const struct cred *old_cred;
 	struct cred *create_cred = NULL;
 	struct dentry *pupper, *oldupper, *slot;
@@ -755,15 +758,26 @@ static int aufsng_rename_undo(struct aufsng_fs *pfs, struct dentry *oldupperdir,
 	return err;
 }
 
-int aufsng_rename(struct mnt_idmap *idmap, struct inode *olddir,
+static bool aufsng_has_lowers(struct inode *inode)
+{
+	struct aufsng_entry *oe;
+	bool ret;
+
+	rcu_read_lock();
+	oe = AUFSNG_I_E(inode);
+	ret = oe && oe->numlower;
+	rcu_read_unlock();
+	return ret;
+}
+
+int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	       struct dentry *old, struct inode *newdir,
 	       struct dentry *new, unsigned int flags)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(old->d_sb);
-	struct mnt_idmap *upper_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *upper_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	const struct cred *old_cred;
 	struct renamedata rd = {};
-	struct aufsng_entry *oe = AUFSNG_I_E(d_inode(old));
 	struct dentry *newupperdir, *oldupperdir, *oldupper;
 	/*
 	 * Rollback safety hinges on whether the upper rename destroyed
@@ -788,14 +802,13 @@ int aufsng_rename(struct mnt_idmap *idmap, struct inode *olddir,
 	 * Renaming a still-merged directory would detach it from its
 	 * lower content; AUFS has no redirect either, so mv falls back.
 	 */
-	if (d_is_dir(old) && oe && oe->numlower)
+	if (d_is_dir(old) && aufsng_has_lowers(d_inode(old)))
 		return -EXDEV;
 	if (replace_dir) {
 		err = aufsng_check_empty_dir(new);
 		if (err)
 			return err;
-		oe = AUFSNG_I_E(d_inode(new));
-		if (oe && oe->numlower)
+		if (aufsng_has_lowers(d_inode(new)))
 			return -EXDEV;
 	}
 
@@ -827,16 +840,10 @@ int aufsng_rename(struct mnt_idmap *idmap, struct inode *olddir,
 	 * branch's subtree for good.
 	 */
 	err = -EXDEV;
-	if (d_is_dir(old)) {
-		oe = AUFSNG_I_E(d_inode(old));
-		if (oe && oe->numlower)
-			goto out;
-	}
-	if (replace_dir) {
-		oe = AUFSNG_I_E(d_inode(new));
-		if (oe && oe->numlower)
-			goto out;
-	}
+	if (d_is_dir(old) && aufsng_has_lowers(d_inode(old)))
+		goto out;
+	if (replace_dir && aufsng_has_lowers(d_inode(new)))
+		goto out;
 
 	covered = aufsng_lower_covers(olddir, &old->d_name);
 	if (covered < 0) {
@@ -888,6 +895,9 @@ int aufsng_rename(struct mnt_idmap *idmap, struct inode *olddir,
 		}
 	}
 
+	rd.mnt_idmap = upper_idmap;
+	rd.old_parent = oldupperdir;
+	rd.new_parent = newupperdir;
 	rd.flags = flags;
 	{
 		struct qstr oldq = QSTR_LEN(old->d_name.name,
@@ -895,13 +905,12 @@ int aufsng_rename(struct mnt_idmap *idmap, struct inode *olddir,
 		struct qstr newq = QSTR_LEN(new->d_name.name,
 					    new->d_name.len);
 
-		err = aufsng_start_renaming(&rd, upper_idmap, oldupperdir,
-					    newupperdir, 0, &oldq, &newq);
+		err = start_renaming(&rd, 0, &oldq, &newq);
 	}
 	if (!err) {
 		had_victim = d_is_positive(rd.new_dentry);
 		err = vfs_rename(&rd);
-		aufsng_end_renaming(&rd, oldupperdir, newupperdir);
+		end_renaming(&rd);
 	}
 	if (err)
 		goto out_unpark;

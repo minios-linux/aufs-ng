@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Copy-up: give a lower-backed object an upper copy before the first
  * modification.  File data goes into a uniquely named temp and is
@@ -40,8 +40,8 @@ static void aufsng_discard_tmp(struct aufsng_fs *pfs, struct dentry *pupper,
 static int aufsng_copy_xattr(struct aufsng_fs *pfs, const struct path *oldpath,
 			  struct dentry *new)
 {
-	struct mnt_idmap *old_idmap = mnt_idmap(oldpath->mnt);
-	struct mnt_idmap *new_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *old_idmap = mnt_idmap(oldpath->mnt);
+	AUFSNG_IDMAP *new_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	ssize_t list_size, size, value_size = 0;
 	char *buf, *name, *value = NULL;
 	int err = 0;
@@ -114,7 +114,7 @@ out:
 static void aufsng_mark_origin(struct aufsng_fs *pfs, struct dentry *upper,
 			    const struct qstr *name)
 {
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	int err = vfs_setxattr(idmap, upper, AUFSNG_XATTR_ORIGIN,
 			       name->name, name->len, 0);
 
@@ -131,7 +131,7 @@ static void aufsng_mark_origin(struct aufsng_fs *pfs, struct dentry *upper,
 bool aufsng_has_origin(struct aufsng_fs *pfs, struct dentry *upper,
 		    const struct qstr *name)
 {
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	char buf[NAME_MAX];
 	ssize_t len;
 
@@ -142,7 +142,7 @@ bool aufsng_has_origin(struct aufsng_fs *pfs, struct dentry *upper,
 static int aufsng_set_attr_from(struct aufsng_fs *pfs, struct dentry *upper,
 			     const struct kstat *stat)
 {
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	struct iattr attr = {
 		.ia_valid = ATTR_UID | ATTR_GID |
 			    ATTR_ATIME | ATTR_MTIME | ATTR_ATIME_SET |
@@ -235,7 +235,7 @@ static struct dentry *aufsng_copy_up_prep_regular(struct aufsng_fs *pfs,
 					       loff_t size,
 					       struct qstr *tmp, char *tmpbuf)
 {
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	struct dentry *work;
 	int tries;
 	int err;
@@ -266,7 +266,7 @@ static struct dentry *aufsng_copy_up_prep_regular(struct aufsng_fs *pfs,
 			goto out_drop;
 		}
 	}
-	err = aufsng_vfs_create(idmap, work, S_IFREG | 0600);
+	err = vfs_create(idmap, work, S_IFREG | 0600, NULL);
 	if (err) {
 		end_dirop(work);
 		work = ERR_PTR(err);
@@ -331,9 +331,10 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
 	 * vfs_rename() moves the file onto @work and leaves rd.new_dentry
 	 * negative; end_renaming() drops the helper's refs.
 	 */
-	err = aufsng_start_renaming_dentry(&rd,
-					    mnt_idmap(aufsng_upper_mnt(pfs)),
-					    pupper, pupper, 0, work, &nameq);
+	rd.mnt_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	rd.old_parent = pupper;
+	rd.new_parent = pupper;
+	err = start_renaming_dentry(&rd, 0, work, &nameq);
 	if (err)
 		return err;
 	/*
@@ -344,11 +345,11 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
 	 * success.  Abort; the opener retries against the new state.
 	 */
 	if (d_is_positive(rd.new_dentry)) {
-		aufsng_end_renaming(&rd, pupper, pupper);
+		end_renaming(&rd);
 		return -ESTALE;
 	}
 	err = vfs_rename(&rd);
-	aufsng_end_renaming(&rd, pupper, pupper);
+	end_renaming(&rd);
 	return err;
 }
 
@@ -362,7 +363,7 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 					  struct dentry *pupper,
 					  const struct kstat *stat)
 {
-	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	struct dentry *slot, *upper = NULL;
 	DEFINE_DELAYED_CALL(done);
 	const char *link = NULL;
@@ -382,8 +383,8 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 
 	switch (stat->mode & S_IFMT) {
 	case S_IFDIR:
-		upper = aufsng_vfs_mkdir(idmap, d_inode(pupper), slot,
-					 stat->mode);
+		upper = vfs_mkdir(idmap, d_inode(pupper), slot,
+				  stat->mode, NULL);
 		if (IS_ERR(upper)) {
 			/* vfs_mkdir consumed the dentry and the lock */
 			do_delayed_call(&done);
@@ -392,13 +393,13 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 		slot = upper;
 		break;
 	case S_IFLNK:
-		err = aufsng_vfs_symlink(idmap, d_inode(pupper), slot, link);
+		err = vfs_symlink(idmap, d_inode(pupper), slot, link, NULL);
 		if (err)
 			goto out_end;
 		break;
 	default:
-		err = aufsng_vfs_mknod(idmap, d_inode(pupper), slot, stat->mode,
-				       stat->rdev);
+		err = vfs_mknod(idmap, d_inode(pupper), slot, stat->mode,
+				stat->rdev, NULL);
 		if (err)
 			goto out_end;
 		break;
@@ -476,29 +477,36 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 		return -ENOENT;
 
 	/*
-	 * The lower source is sampled without oi->lock: safe to READ (a
-	 * superseded stack stays parked until eviction) but not
-	 * guaranteed current, since a removal re-points the stack.  The
-	 * commit re-reads it under oi->lock and aborts with -ESTALE, so a
-	 * copy-up can never publish content from a removed branch.
+	 * The lower source is sampled without oi->lock: safe to READ (it
+	 * is referenced under RCU) but not guaranteed current, since a
+	 * removal re-points the stack.  The commit re-reads it under
+	 * oi->lock and aborts with -ESTALE, so a copy-up can never
+	 * publish content from a removed branch.
 	 */
+	rcu_read_lock();
 	oe = AUFSNG_I_E(inode);
-	if (!oe || !oe->numlower)
+	if (!oe || !oe->numlower) {
+		rcu_read_unlock();
 		return -ENOENT;
+	}
 	lowerpath.mnt = oe->lowerstack[0].mnt;
 	lowerpath.dentry = oe->lowerstack[0].dentry;
+	path_get(&lowerpath);
+	rcu_read_unlock();
 
 	err = vfs_getattr(&lowerpath, &stat,
 			  STATX_BASIC_STATS, AT_STATX_SYNC_AS_STAT);
 	if (err)
-		return err;
+		goto out_path;
 
 	/* the data-filled temp is built before any lock (see prep_regular) */
 	if (S_ISREG(stat.mode)) {
 		work = aufsng_copy_up_prep_regular(pfs, &lowerpath, pupper,
 						stat.size, &tmpq, tmpbuf);
-		if (IS_ERR(work))
-			return PTR_ERR(work);
+		if (IS_ERR(work)) {
+			err = PTR_ERR(work);
+			goto out_path;
+		}
 	}
 
 	/*
@@ -526,7 +534,10 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	 * the data would come from the REMOVED branch.  Abort; the caller
 	 * retries against the new stack.
 	 */
-	if (AUFSNG_I_E(inode) != oe) {
+	oe = AUFSNG_I_E(inode);
+	if (!oe || !oe->numlower ||
+	    oe->lowerstack[0].dentry != lowerpath.dentry ||
+	    oe->lowerstack[0].mnt != lowerpath.mnt) {
 		err = -ESTALE;
 		goto out;
 	}
@@ -579,6 +590,8 @@ out_tmp:
 		dput(work);
 	}
 	release_dentry_name_snapshot(&ns);
+out_path:
+	path_put(&lowerpath);
 	return err;
 }
 

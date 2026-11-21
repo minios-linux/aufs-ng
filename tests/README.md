@@ -13,8 +13,9 @@ tests/run-tests.sh
 
 No root is required. The guest runs on your own root (via hostfs), so
 it needs `python3`, the `attr` package (`getfattr`/`setfattr`) for the
-inode-identity checks, and `util-linux` (`truncate`/`fallocate`) for
-the set-id checks; the script says so and stops if any is missing.
+inode-identity checks, `util-linux` (`truncate`/`fallocate`) for the
+set-id checks, and `e2fsprogs` (`chattr`) for the casefold checks; the
+script says so and stops if any is missing.
 
 The kernel source tree is looked for as `linux-*/` first in `tests/`,
 then in the `aufs-ng/` folder above it. If neither has one, the latest
@@ -59,16 +60,3 @@ description unique — a failure's `TEST-FAIL:` marker is grepped
 verbatim by the host judge. Then bump **`TOTAL`** in `guest_main()`;
 the suite asserts `TOTAL` matches the number of checks actually run,
 so a stale count fails the run loudly rather than silently.
-
-## Local filesystem-root regression on a distribution kernel
-
-`ext4-root-vm.sh` checks local block-backed filesystem roots on a real
-distribution kernel. It is separate from the tmpfs-oriented UML suite and
-refuses to run unless the disposable VM has `aufsng_test=1` in its kernel
-command line. Run it as root only in that VM after loading the candidate module.
-
-It creates private temporary loop images and checks ext4, ext2 and, when
-`mkfs.btrfs` is installed, Btrfs roots. The ext4 checks also cover bind-mounted,
-static and dynamically added branches, copy-up and whiteouts. Casefold roots
-and AUFS roots remain rejected. The helper does not install or replace a kernel
-module itself.

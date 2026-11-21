@@ -1,33 +1,8 @@
-Description: add Linux 6.12 compatibility
- Backport aufs-ng to Linux 6.12 while keeping newer-kernel support. Kernel API
- differences are isolated in compat.h, including the two backing_file_open()
- ABIs present across the 6.12 stable series.
-Author: MiniOS Linux Team <crims0n@minios.dev>
-Forwarded: not-yet
-Last-Update: 2026-08-29
-
-diff --git a/README.md b/README.md
-index 20654f3..a3898a0 100644
---- a/README.md
-+++ b/README.md
-@@ -145,8 +145,10 @@ Also, some `aufs` features are intentionally out of scope:
- 
- ## Building
- 
--Needs a **64-bit** kernel: inode numbers carry the layer a file came
--from in their high bits, which a 32-bit inode number cannot hold.
-+Needs a **64-bit Linux 6.12 or later** kernel: inode numbers carry the
-+layer a file came from in their high bits, which a 32-bit inode number
-+cannot hold. Kernel API differences from 6.12 onward are isolated in
-+`compat.h` so the filesystem code stays version-independent.
- 
- Best built **into the kernel** (`CONFIG_AUFSNG_FS=y`) as a live-boot
- sequence typically needs this filesystem type mounted before any
 diff --git a/compat.h b/compat.h
-index 1f328fa..ac910b8 100644
+index e7f0e8d..8a79b11 100644
 --- a/compat.h
 +++ b/compat.h
-@@ -7,9 +7,527 @@
+@@ -7,15 +7,10 @@
  #define AUFSNG_COMPAT_H
  
  #include <linux/version.h>
@@ -35,10 +10,21 @@ index 1f328fa..ac910b8 100644
  
 -#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
 -#error "aufs-ng supports kernel 7.1 and later"
+-#endif
+-
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+-#define AUFSNG_CREATE_EXCL
+-#else
+-#define AUFSNG_CREATE_EXCL , bool excl
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
 +#error "aufs-ng supports kernel 6.12 and later"
-+#endif
-+
+ #endif
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+@@ -24,4 +19,527 @@
+ #define AUFSNG_IDMAP struct mnt_idmap
+ #endif
+ 
 +#ifndef QSTR_LEN
 +#define QSTR_LEN(n, l) ((struct qstr)QSTR_INIT(n, l))
 +#endif
@@ -476,27 +462,27 @@ index 1f328fa..ac910b8 100644
 +	dput(rd->new_dentry);
 +}
 +#else
-+static inline int aufsng_vfs_create(struct mnt_idmap *idmap,
++static inline int aufsng_vfs_create(AUFSNG_IDMAP *idmap,
 +				    struct dentry *dentry, umode_t mode)
 +{
 +	return vfs_create(idmap, dentry, mode, NULL);
 +}
 +
 +static inline struct dentry *
-+aufsng_vfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
++aufsng_vfs_mkdir(AUFSNG_IDMAP *idmap, struct inode *dir,
 +		 struct dentry *dentry, umode_t mode)
 +{
 +	return vfs_mkdir(idmap, dir, dentry, mode, NULL);
 +}
 +
-+static inline int aufsng_vfs_mknod(struct mnt_idmap *idmap, struct inode *dir,
++static inline int aufsng_vfs_mknod(AUFSNG_IDMAP *idmap, struct inode *dir,
 +				   struct dentry *dentry, umode_t mode,
 +				   dev_t dev)
 +{
 +	return vfs_mknod(idmap, dir, dentry, mode, dev, NULL);
 +}
 +
-+static inline int aufsng_vfs_symlink(struct mnt_idmap *idmap,
++static inline int aufsng_vfs_symlink(AUFSNG_IDMAP *idmap,
 +				     struct inode *dir,
 +				     struct dentry *dentry,
 +				     const char *oldname)
@@ -504,14 +490,14 @@ index 1f328fa..ac910b8 100644
 +	return vfs_symlink(idmap, dir, dentry, oldname, NULL);
 +}
 +
-+static inline int aufsng_vfs_rmdir(struct mnt_idmap *idmap, struct inode *dir,
++static inline int aufsng_vfs_rmdir(AUFSNG_IDMAP *idmap, struct inode *dir,
 +				   struct dentry *dentry)
 +{
 +	return vfs_rmdir(idmap, dir, dentry, NULL);
 +}
 +
 +static inline int
-+aufsng_start_renaming(struct renamedata *rd, struct mnt_idmap *idmap,
++aufsng_start_renaming(struct renamedata *rd, AUFSNG_IDMAP *idmap,
 +		      struct dentry *old_parent, struct dentry *new_parent,
 +		      int lookup_flags, struct qstr *old_last,
 +		      struct qstr *new_last)
@@ -523,7 +509,7 @@ index 1f328fa..ac910b8 100644
 +}
 +
 +static inline int
-+aufsng_start_renaming_dentry(struct renamedata *rd, struct mnt_idmap *idmap,
++aufsng_start_renaming_dentry(struct renamedata *rd, AUFSNG_IDMAP *idmap,
 +			     struct dentry *old_parent,
 +			     struct dentry *new_parent, int lookup_flags,
 +			     struct dentry *old_dentry,
@@ -554,11 +540,17 @@ index 1f328fa..ac910b8 100644
 +
 +#define lookup_one_positive_unlocked(idmap, name, base) \
 +	aufsng_lookup_one_positive_unlocked(idmap, name, base)
- #endif
- 
++#endif
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
++#define AUFSNG_CREATE_EXCL
++#else
++#define AUFSNG_CREATE_EXCL , bool excl
++#endif
++
  #endif /* AUFSNG_COMPAT_H */
 diff --git a/copy_up.c b/copy_up.c
-index d358f81..7b3a9ed 100644
+index 6c91851..7449a8f 100644
 --- a/copy_up.c
 +++ b/copy_up.c
 @@ -266,7 +266,7 @@ static struct dentry *aufsng_copy_up_prep_regular(struct aufsng_fs *pfs,
@@ -627,11 +619,11 @@ index d358f81..7b3a9ed 100644
  			goto out_end;
  		break;
 diff --git a/dcache.c b/dcache.c
-index c9f55c1..4367e03 100644
+index 4926d7a..69fee2d 100644
 --- a/dcache.c
 +++ b/dcache.c
-@@ -289,6 +289,8 @@ static int aufsng_d_revalidate(struct inode *dir, const struct qstr *name,
- 	return aufsng_positive_valid(dir, name, dentry, flags);
+@@ -310,6 +310,8 @@ static int aufsng_d_revalidate(struct inode *dir, const struct qstr *name,
+ 	return aufsng_positive_valid(dir, name, dentry, inode, flags);
  }
  
 +AUFSNG_D_REVALIDATE_COMPAT(aufsng_d_revalidate)
@@ -641,7 +633,7 @@ index c9f55c1..4367e03 100644
 +	.d_revalidate		= AUFSNG_D_REVALIDATE_FN(aufsng_d_revalidate),
  };
 diff --git a/dir.c b/dir.c
-index 1652d06..08f659c 100644
+index 9d5ba93..108089a 100644
 --- a/dir.c
 +++ b/dir.c
 @@ -60,7 +60,7 @@ static int aufsng_create_marker(struct aufsng_fs *pfs, struct dentry *upperdir,
@@ -708,7 +700,7 @@ index 1652d06..08f659c 100644
  		break;
  	}
  	if (err) {
-@@ -891,9 +888,6 @@ int aufsng_rename(struct mnt_idmap *idmap, struct inode *olddir,
+@@ -895,9 +892,6 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
  		}
  	}
  
@@ -718,7 +710,7 @@ index 1652d06..08f659c 100644
  	rd.flags = flags;
  	{
  		struct qstr oldq = QSTR_LEN(old->d_name.name,
-@@ -901,12 +895,13 @@ int aufsng_rename(struct mnt_idmap *idmap, struct inode *olddir,
+@@ -905,12 +899,13 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
  		struct qstr newq = QSTR_LEN(new->d_name.name,
  					    new->d_name.len);
  
@@ -735,7 +727,7 @@ index 1652d06..08f659c 100644
  	if (err)
  		goto out_unpark;
 diff --git a/file.c b/file.c
-index 40fcd19..6dc35fc 100644
+index 8e2af7e..df5254d 100644
 --- a/file.c
 +++ b/file.c
 @@ -23,16 +23,19 @@ static void aufsng_file_accessed(struct file *file)
@@ -847,19 +839,19 @@ index 40fcd19..6dc35fc 100644
  
  static int aufsng_fsync(struct file *file, loff_t start, loff_t end,
 diff --git a/inode.c b/inode.c
-index 55f24a5..c1f6622 100644
+index e5baaee..1ad0461 100644
 --- a/inode.c
 +++ b/inode.c
-@@ -25,7 +25,7 @@ static int aufsng_getattr(struct mnt_idmap *idmap, const struct path *path,
+@@ -25,7 +25,7 @@ static int aufsng_getattr(AUFSNG_IDMAP *idmap, const struct path *path,
  
- 	aufsng_path_real(inode, &realpath);
+ 	aufsng_path_real_get(inode, &realpath);
  	old_cred = override_creds(pfs->creator_cred);
 -	err = vfs_getattr(&realpath, stat, request_mask, flags);
 +	err = aufsng_vfs_getattr(&realpath, stat, request_mask, flags);
  	revert_creds(old_cred);
+ 	aufsng_path_real_put(inode, &realpath);
  	if (err)
- 		return err;
-@@ -236,10 +236,12 @@ const struct xattr_handler * const aufsng_xattr_handlers[] = {
+@@ -239,10 +239,12 @@ const struct xattr_handler * const aufsng_xattr_handlers[] = {
  	NULL,
  };
  
@@ -874,7 +866,7 @@ index 55f24a5..c1f6622 100644
  	.symlink	= aufsng_symlink,
  	.link		= aufsng_link,
 diff --git a/readdir.c b/readdir.c
-index 1d9ca52..7ff9d95 100644
+index 2fd3613..7165785 100644
 --- a/readdir.c
 +++ b/readdir.c
 @@ -24,7 +24,6 @@
@@ -885,7 +877,7 @@ index 1d9ca52..7ff9d95 100644
  #include "aufsng.h"
  
  struct aufsng_cache_entry {
-@@ -344,7 +343,7 @@ static int aufsng_dir_read_layer(struct aufsng_fs *pfs, const struct path *realp
+@@ -347,7 +346,7 @@ static int aufsng_dir_read_layer(struct aufsng_fs *pfs, const struct path *realp
  {
  	struct aufsng_readdir_data rdd = {
  		.dd.ctx.actor = aufsng_fill_merge,
@@ -894,8 +886,8 @@ index 1d9ca52..7ff9d95 100644
  		.cache = cache,
  		.idx = idx,
  	};
-@@ -768,7 +767,7 @@ int aufsng_clear_whiteouts(struct aufsng_fs *pfs, struct dentry *upperdir)
- 	struct mnt_idmap *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+@@ -771,7 +770,7 @@ int aufsng_clear_whiteouts(struct aufsng_fs *pfs, struct dentry *upperdir)
+ 	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
  	struct aufsng_wh_sweep sw = {
  		.dd.ctx.actor = aufsng_wh_sweep_actor,
 -		.dd.ctx.count = INT_MAX,
@@ -903,7 +895,7 @@ index 1d9ca52..7ff9d95 100644
  	};
  	struct aufsng_wh_sweep_name *p, *n;
  	struct path realpath = {
-@@ -811,9 +810,7 @@ int aufsng_clear_whiteouts(struct aufsng_fs *pfs, struct dentry *upperdir)
+@@ -814,9 +813,7 @@ int aufsng_clear_whiteouts(struct aufsng_fs *pfs, struct dentry *upperdir)
  				 * dir; sweep them too.
  				 */
  				if (d_is_dir(whd))
