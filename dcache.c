@@ -202,6 +202,10 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 			ret = 0;	/* whited out: the name is deleted now */
 			goto out;
 		}
+		if (!this && upper && !(oe && oe->numlower)) {
+			ret = 0;
+			goto out;
+		}
 		if (this) {
 			/*
 			 * The rw branch now provides the name.  A same-type

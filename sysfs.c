@@ -177,15 +177,18 @@ void aufsng_sysfs_sync(struct super_block *sb)
 int aufsng_sysfs_mount(struct super_block *sb)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(sb);
+	struct kobject *root = smp_load_acquire(&aufsng_sysfs_root);
 	struct aufsng_sysfs *s;
 	int err;
 
+	if (!root)
+		return -EAGAIN;
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
 	s->sb = sb;
 	err = kobject_init_and_add(&s->kobj, &aufsng_sysfs_ktype,
-				   aufsng_sysfs_root, "si_%lx", pfs->si_id);
+				   root, "si_%lx", pfs->si_id);
 	if (err) {
 		kobject_put(&s->kobj);
 		return err;
@@ -208,8 +211,12 @@ void aufsng_sysfs_umount(struct super_block *sb)
 
 int __init aufsng_sysfs_init(void)
 {
-	aufsng_sysfs_root = kobject_create_and_add(AUFSNG_NAME, fs_kobj);
-	return aufsng_sysfs_root ? 0 : -ENOMEM;
+	struct kobject *root = kobject_create_and_add(AUFSNG_NAME, fs_kobj);
+
+	if (!root)
+		return -ENOMEM;
+	smp_store_release(&aufsng_sysfs_root, root);
+	return 0;
 }
 
 void aufsng_sysfs_exit(void)

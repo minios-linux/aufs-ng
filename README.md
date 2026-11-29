@@ -80,8 +80,8 @@ ones are refused. XFS `ascii-ci` and `ntfs` `nocase` are not detected, so
 don't use them.
 
 - `udba=` — whether to notice changes made directly inside a layer, behind
-  the union's back. `reval` (the default) notices them; `none` trusts the
-  cache and is a bit faster.
+  the union's back. `reval` (the default) notices them; `notify` is accepted
+  and works like `reval`; `none` trusts the cache and is a bit faster.
 - `xino=`, `noxino`, `dirperm1`, `nowarn_perm` — taken for compatibility;
   they change nothing here.
 
@@ -170,7 +170,7 @@ echo "CONFIG_AUFSNG_FS=y" >> .config
 
 Then build the kernel as usual. 
 
-For a live-boot system it's recommend to use `CONFIG_AUFSNG_FS=y` (instead
+For a live-boot system it's recommended to use `CONFIG_AUFSNG_FS=y` (instead
 of `CONFIG_AUFSNG_FS=m`) because the filesystem is mounted before any
 loadable module can be reached.
 

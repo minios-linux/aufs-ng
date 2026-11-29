@@ -20,8 +20,9 @@ script says so and stops if any is missing.
 
 The kernel source tree is looked for as `linux-*/` first in `tests/`,
 then in the `aufs-ng/` folder above it. If neither has one, the latest
-stable kernel is downloaded from kernel.org into the aufs-ng folder,
-so the very first run on a fresh checkout is self-contained.
+stable kernel is downloaded from kernel.org into the aufs-ng folder
+(this needs `curl` or `wget` and `tar` with xz support), so the very
+first run on a fresh checkout is self-contained.
 
 It's also possible to specify a kernel source path:
 

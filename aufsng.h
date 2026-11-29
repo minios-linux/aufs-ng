@@ -604,6 +604,7 @@ struct posix_acl *aufsng_get_acl_path(const struct path *path, int type,
 
 /* copy_up.c */
 int aufsng_copy_up(struct dentry *dentry);
+int aufsng_copy_up_size(struct dentry *dentry, loff_t max_size);
 struct dentry *aufsng_copy_up_upper(struct dentry *dentry);
 unsigned int aufsng_read_protattr(struct aufsng_fs *pfs, struct dentry *upper);
 

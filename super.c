@@ -176,6 +176,20 @@ static int aufsng_statfs(struct dentry *dentry, struct kstatfs *buf)
 	return err;
 }
 
+static int aufsng_sync_fs(struct super_block *sb, int wait)
+{
+	struct super_block *upper_sb;
+	int ret;
+
+	if (!wait)
+		return 0;
+	upper_sb = aufsng_upper_mnt(AUFSNG_FS(sb))->mnt_sb;
+	down_read_nested(&upper_sb->s_umount, SINGLE_DEPTH_NESTING);
+	ret = sync_filesystem(upper_sb);
+	up_read(&upper_sb->s_umount);
+	return ret;
+}
+
 static int aufsng_show_options(struct seq_file *m, struct dentry *dentry)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(dentry->d_sb);
@@ -305,6 +319,7 @@ const struct super_operations aufsng_super_operations = {
 	.destroy_inode	= aufsng_destroy_inode,
 	.free_inode	= aufsng_free_inode,
 	.put_super	= aufsng_put_super,
+	.sync_fs	= aufsng_sync_fs,
 	.statfs		= aufsng_statfs,
 	.show_options	= aufsng_show_options,
 };

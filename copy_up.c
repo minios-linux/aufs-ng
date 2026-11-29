@@ -142,16 +142,22 @@ static int aufsng_copy_xattr(struct aufsng_fs *pfs, const struct path *oldpath,
 retry:
 		size = vfs_getxattr(old_idmap, oldpath->dentry, name, value,
 				    value_size);
-		if (size == -ERANGE || size > value_size) {
-			void *new_value;
+		if (size == -ERANGE) {
+			size = vfs_getxattr(old_idmap, oldpath->dentry,
+					    name, NULL, 0);
+			if (size >= 0 && size <= value_size)
+				goto retry;
+		}
+		if (size == -ENODATA || size == -EOPNOTSUPP ||
+		    size == -EPERM || size == -EACCES)
+			continue;
+		if (size < 0) {
+			err = size;
+			break;
+		}
+		if (size > value_size) {
+			void *new_value = kvmalloc(size, GFP_KERNEL);
 
-			/* The call above was the size probe; only -ERANGE needs a new one */
-			if (size == -ERANGE)
-				size = vfs_getxattr(old_idmap, oldpath->dentry,
-						    name, NULL, 0);
-			if (size < 0)
-				continue;
-			new_value = kvmalloc(size, GFP_KERNEL);
 			if (!new_value) {
 				err = -ENOMEM;
 				break;
@@ -161,8 +167,6 @@ retry:
 			value_size = size;
 			goto retry;
 		}
-		if (size < 0)
-			continue;
 
 		err = vfs_setxattr(new_idmap, new, name, value, size, 0);
 		if (err) {
@@ -632,7 +636,7 @@ out_end:
 }
 
 /* copy up one object whose parent already has an upper dir */
-static int aufsng_copy_up_one(struct dentry *dentry)
+static int aufsng_copy_up_one(struct dentry *dentry, loff_t max_size)
 {
 	struct inode *inode = d_inode(dentry);
 	struct aufsng_inode *oi = AUFSNG_I(inode);
@@ -707,7 +711,8 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	/* the data-filled temp is built before any lock (see prep_regular) */
 	if (S_ISREG(stat.mode)) {
 		work = aufsng_copy_up_prep_regular(pfs, &lowerpath, pupper,
-						stat.size, &tmpq, tmpbuf);
+						min(stat.size, max_size),
+						&tmpq, tmpbuf);
 		if (IS_ERR(work)) {
 			err = PTR_ERR(work);
 			goto out_path;
@@ -828,7 +833,7 @@ out_parent:
  * the walk is not atomic against a rw->ro flip - ancestors copied up
  * before it stay, which is benign, and the walk still fails EROFS.
  */
-int aufsng_copy_up(struct dentry *dentry)
+int aufsng_copy_up_size(struct dentry *dentry, loff_t max_size)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(dentry->d_sb);
 	const struct cred *old_cred;
@@ -852,7 +857,8 @@ int aufsng_copy_up(struct dentry *dentry)
 			next = parent;
 		}
 
-		err = aufsng_copy_up_one(next);
+		err = aufsng_copy_up_one(next, next == dentry ? max_size :
+							       LLONG_MAX);
 		/*
 		 * -ESTALE: a removal re-pointed the source stack mid-copy.
 		 * The retry copies the survivor.
@@ -878,6 +884,11 @@ int aufsng_copy_up(struct dentry *dentry)
 
 	revert_creds(old_cred);
 	return err;
+}
+
+int aufsng_copy_up(struct dentry *dentry)
+{
+	return aufsng_copy_up_size(dentry, LLONG_MAX);
 }
 
 /*

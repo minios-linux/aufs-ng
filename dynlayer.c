@@ -323,7 +323,7 @@ struct aufsng_memo_ent {
 	 * union name is gone, so every cached directory at or below it
 	 * must be unhashed, not kept on its pre-add stack.
 	 */
-	bool blocked;
+	bool hidden;
 };
 
 /*
@@ -359,7 +359,7 @@ static struct aufsng_memo_ent *aufsng_memo_find(struct aufsng_splice_memo *memo,
 /* best effort: an allocation failure just skips the memoization */
 static void aufsng_memo_store(struct aufsng_splice_memo *memo,
 			   struct dentry *d, struct dentry *branchd,
-			   bool blocked)
+			   bool hidden)
 {
 	struct aufsng_memo_ent *e = kmalloc(sizeof(*e), GFP_KERNEL);
 
@@ -367,7 +367,7 @@ static void aufsng_memo_store(struct aufsng_splice_memo *memo,
 		return;
 	e->uniond = dget(d);
 	e->branchd = branchd ? dget(branchd) : NULL;
-	e->blocked = blocked;
+	e->hidden = hidden;
 	hash_add(memo->tbl, &e->node, (unsigned long)d);
 }
 
@@ -422,11 +422,6 @@ static void aufsng_memo_free(struct aufsng_splice_memo *memo)
  * per-level rules a fresh lookup applies.  The branch child (ref held)
  * or NULL when the path is not provided - also on transient errors,
  * where skipping just leaves the pre-add view until eviction.
- *
- * @blocked is set when the new branch HIDES the object at this level:
- * a whiteout, or a same-named non-directory, with no upper to win.  A
- * fresh lookup would not find the cached directory at all, so the
- * caller must unhash it.
  */
 static struct dentry *aufsng_dyn_resolve_step(struct aufsng_fs *pfs,
 					   struct vfsmount *mnt,
@@ -434,7 +429,7 @@ static struct dentry *aufsng_dyn_resolve_step(struct aufsng_fs *pfs,
 					   struct dentry *pbase,
 					   struct dentry *d,
 					   struct aufsng_splice_memo *memo,
-					   bool *blocked)
+					   bool *hidden)
 {
 	struct dentry *pupper = aufsng_upperdentry(punion);
 	struct dentry *child = NULL;
@@ -474,7 +469,7 @@ static struct dentry *aufsng_dyn_resolve_step(struct aufsng_fs *pfs,
 	wh = aufsng_check_whiteout(mnt, pbase, &ns.name);
 	if (wh) {
 		if (wh == 1)
-			*blocked = !aufsng_upperdentry(d_inode(d));
+			*hidden = true;
 		goto out;
 	}
 
@@ -486,7 +481,7 @@ static struct dentry *aufsng_dyn_resolve_step(struct aufsng_fs *pfs,
 		 * A same-named non-directory ends the merge at itself: a
 		 * lower-only directory is shadowed, as if deleted.
 		 */
-		*blocked = !aufsng_upperdentry(d_inode(d));
+		*hidden = true;
 		dput(child);
 		child = NULL;
 	}
@@ -507,7 +502,7 @@ static struct dentry *aufsng_dyn_resolve_lower(struct aufsng_fs *pfs,
 					    struct inode *inode,
 					    struct vfsmount *mnt,
 					    struct aufsng_splice_memo *memo,
-					    bool *blocked)
+					    bool *blocked, bool *cut)
 {
 	struct dentry *stack[AUFSNG_RESOLVE_MAXDEPTH];
 	struct dentry *cur, *par, *base;
@@ -535,22 +530,24 @@ static struct dentry *aufsng_dyn_resolve_lower(struct aufsng_fs *pfs,
 		struct dentry *pu = (i == n - 1) ? sb->s_root : stack[i + 1];
 		struct aufsng_memo_ent *hit = aufsng_memo_find(memo, stack[i]);
 		struct dentry *child;
-		bool blk = false;
+		bool hid = false;
 
 		if (hit) {
 			child = hit->branchd ? dget(hit->branchd) : NULL;
-			blk = hit->blocked;
+			hid = hit->hidden;
 		} else {
 			child = aufsng_dyn_resolve_step(pfs, mnt, d_inode(pu),
 						     base, stack[i], memo,
-						     &blk);
-			aufsng_memo_store(memo, stack[i], child, blk);
+						     &hid);
+			aufsng_memo_store(memo, stack[i], child, hid);
 		}
 		dput(base);
 		base = child;
-		if (blk) {
-			/* an ancestor gone hides the whole subtree */
-			*blocked = true;
+		if (hid) {
+			if (aufsng_upperdentry(inode))
+				*cut = true;
+			else
+				*blocked = true;
 			break;
 		}
 		if (!base)
@@ -672,10 +669,10 @@ static void aufsng_dyn_splice_cached(struct aufsng_fs *pfs, struct super_block *
 	for (i = 0; i < ndirs; i++) {
 		struct aufsng_entry *neu;
 		struct aufsng_dyn_parked *pk;
-		bool blocked = false;
+		bool blocked = false, cut = false;
 		struct dentry *nd = aufsng_dyn_resolve_lower(pfs, sb, dirs[i],
 							  layer->mnt, memo,
-							  &blocked);
+							  &blocked, &cut);
 
 		if (blocked) {
 			/*
@@ -693,12 +690,23 @@ static void aufsng_dyn_splice_cached(struct aufsng_fs *pfs, struct super_block *
 			atomic64_inc(&AUFSNG_I(dirs[i])->version);
 			continue;
 		}
-		if (!nd)
-			continue;
-		neu = aufsng_dyn_prep_splice(pfs, dirs[i], nd, layer);
-		dput(nd);
-		if (IS_ERR_OR_NULL(neu))
-			continue;
+		if (cut) {
+			struct aufsng_entry *cur = AUFSNG_I_E(dirs[i]);
+
+			if (!cur || !cur->numlower)
+				continue;
+			neu = aufsng_alloc_entry(0);
+			if (!neu)
+				continue;
+			neu->stop = layer;
+		} else {
+			if (!nd)
+				continue;
+			neu = aufsng_dyn_prep_splice(pfs, dirs[i], nd, layer);
+			dput(nd);
+			if (IS_ERR_OR_NULL(neu))
+				continue;
+		}
 		pk = kmalloc(struct_size(pk, mnts, 0), GFP_KERNEL);
 		if (!pk) {
 			aufsng_free_entry(neu);

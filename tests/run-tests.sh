@@ -15,7 +15,7 @@ guest_main() {
 	$M tmpfs tmpfs /mnt
 	$M sysfs sysfs /sys
 
-	N=0; TOTAL=188; PASS=0; FAIL=0
+	N=0; TOTAL=196; PASS=0; FAIL=0
 	ok()  { N=$((N+1)); PASS=$((PASS+1))
 		printf '%d/%d - %s... \033[1;32mPASSED\033[0m\n' "$N" "$TOTAL" "$1"; }
 	bad() { N=$((N+1)); FAIL=$((FAIL+1))
@@ -172,13 +172,15 @@ guest_main() {
 	echo "=== 11. add/del + pinned cwd stress (race regression) ==="
 	( cd $U/dir && for i in $(seq 1 400); do stat $U >/dev/null 2>&1; stat . >/dev/null 2>&1; ls $U/bin >/dev/null 2>&1; cat /proc/mounts >/dev/null 2>&1; done ) &
 	SPID=$!
+	sfail=0
 	for i in $(seq 1 25); do
-		$M aufs aufs $U "add=1:$L3=rr" 32 2>/dev/null
+		$M aufs aufs $U "add=1:$L3=rr" 32 2>/dev/null || sfail=$((sfail+1))
 		stat $U >/dev/null 2>&1; ls $U >/dev/null 2>&1
-		$M aufs aufs $U "del=$L3" 32 2>/dev/null
+		$M aufs aufs $U "del=$L3" 32 2>/dev/null || sfail=$((sfail+1))
 	done
 	wait $SPID
-	ok "add/del stress with pinned cwd survived"
+	[ $sfail = 0 ] && ok "add/del stress with pinned cwd survived" \
+		|| bad "add/del stress with pinned cwd survived ($sfail remounts failed)"
 
 	echo "=== 12. lookup/readdir agreement after add ==="
 	mkdir -p $L3/dir; echo l3wins > $L3/dir/file
@@ -200,6 +202,23 @@ guest_main() {
 	grep -q winside $U/wdir/wfile 2>/dev/null \
 		&& ok "dir returns after branch removal" || bad "dir returns after branch removal"
 	rm -f $L3/.wh.wdir
+	mkdir -p $L1/cdir; echo cinside > $L1/cdir/cfile
+	touch $U/cdir/cnew
+	cat $U/cdir/cfile >/dev/null
+	exec 8<$U/cdir
+	touch $L3/.wh.cdir
+	$M aufs aufs $U "add=1:$L3=rr" 32
+	checkfail "whiteout in added branch hides lower files of a copied-up dir" \
+		test -e $U/cdir/cfile
+	cls=$(ls $U/cdir) && ! printf '%s\n' "$cls" | grep -q '^cfile$' \
+		&& ok "readdir of the copied-up dir agrees after add" \
+		|| bad "readdir of the copied-up dir agrees after add"
+	check "copied-up dir keeps its own files after add" test -e $U/cdir/cnew
+	$M aufs aufs $U "del=$L3" 32
+	check "lower files of the copied-up dir return after branch removal" \
+		grep -q cinside $U/cdir/cfile
+	exec 8<&-
+	rm -f $L3/.wh.cdir
 
 	echo "=== 14. branch add shadows a cached dir with a file ==="
 	mkdir -p $L1/sdir; echo sinside > $L1/sdir/sfile
@@ -226,6 +245,14 @@ guest_main() {
 	test -f $W/.wh.odir && bad "whiteout rolled back on failed rmdir" \
 		|| ok "whiteout rolled back on failed rmdir"
 	mv $W/odir-renamed $W/odir                       # restore
+	echo upper-only > $U/oobren
+	cat $U/oobren >/dev/null
+	mv $W/oobren $W/oobren2
+	checkfail "out-of-band rename of an upper-only file drops the old name" \
+		test -e $U/oobren
+	check "out-of-band rename of an upper-only file shows the new name" \
+		grep -q upper-only $U/oobren2
+	rm -f $W/oobren2
 
 	echo "=== 16. copy-up fidelity: data, mode, owner, st_ino ==="
 	# A multi-block file (~288 KiB) so the copy-up data loop runs many
@@ -1002,6 +1029,7 @@ while True:
 	truncate -s 64M $SL/sparse $SL/empty $SL/tail
 	printf data | dd of=$SL/sparse bs=4k seek=8192 conv=notrunc status=none
 	printf data | dd of=$SL/tail bs=4k seek=16383 conv=notrunc status=none
+	yes x | head -c 4194304 > $SL/full
 	$M aufs aufs $SU "br:$SW=rw:$SL=ro" || bad "precondition: sparse union mount"
 	check "copy-up of a sparse file larger than the rw branch succeeds" \
 		touch $SU/sparse
@@ -1020,6 +1048,12 @@ while True:
 	cmp -s $SW/tail $SL/tail && [ "$b" -le 64 ] 2>/dev/null \
 		&& ok "copy-up of a file with data after a hole up to its end" \
 		|| bad "copy-up of a file with data after a hole up to its end ($b blocks)"
+	( : > $SU/full ) 2>/dev/null \
+		&& ok "truncating open of a file larger than the rw branch succeeds" \
+		|| bad "truncating open of a file larger than the rw branch succeeds"
+	[ "$(stat -c %s $SW/full 2>/dev/null)" = 0 ] \
+		&& ok "truncating open leaves an empty upper copy" \
+		|| bad "truncating open leaves an empty upper copy ($(stat -c %s $SW/full 2>/dev/null))"
 	$M -u $SU; $M -u $SW; $M -u $SL
 
 	echo "=== 39. branch list in /sys/fs/aufs/si_<id>/br<N> ==="

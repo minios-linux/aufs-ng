@@ -46,7 +46,9 @@ static int aufsng_open(struct inode *inode, struct file *file)
 
 	if ((file->f_flags & O_ACCMODE) != O_RDONLY &&
 	    !aufsng_upperdentry(inode)) {
-		int err = aufsng_copy_up(file->f_path.dentry);
+		int err = aufsng_copy_up_size(file->f_path.dentry,
+					      file->f_flags & O_TRUNC ?
+					      0 : LLONG_MAX);
 
 		if (err)
 			return err;
