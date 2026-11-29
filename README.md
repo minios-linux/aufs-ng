@@ -24,7 +24,7 @@ and mount grammar, while providing the following improvements:
 
 - **No kernel patches** — every symbol it uses is a standard, currently
   exported kernel API.
-- **A much smaller surface** — ~5,000 lines, vs. `aufs`'s ~28,000.
+- **A much smaller surface** — ~6,000 lines, vs. `aufs`'s ~28,000.
 - **Modern I/O passthrough** — reads/writes/splice/mmap go through the
   kernel's `backing_file_*` API (the same infrastructure FUSE passthrough
   and `OverlayFS` use) instead of taking a filesystem-wide lock on every
@@ -114,12 +114,14 @@ One step order differs: a rename writes its marker after the rename instead
 of before, so a crash cannot hide the file halfway. Deletes keep `aufs`'s
 order, so a deleted file can never quietly come back.
 
-`aufs-ng` writes one thing `aufs` does not. A file copied into the writable
-layer gets a `trusted.aufs_ng.origin` xattr naming the file it came from,
-which is what keeps its inode number the same afterwards — the job `aufs`
-uses its `xino` tables for. It is hidden from the union. Only a real copy
-gets it, so a file that merely ends up with the same name as one below is a
-different file with its own inode number, as on any normal filesystem.
+`aufs-ng` writes two things `aufs` does not, both hidden from the union. A
+file copied into the writable layer gets a `trusted.aufs_ng.origin` xattr
+naming the file it came from, which is what keeps its inode number the same
+afterwards — the job `aufs` uses its `xino` tables for. Only a real copy gets
+it, so a file that merely ends up with the same name as one below is a
+different file with its own inode number, as on any normal filesystem. Hard
+links and renames of a copy keep its number, and the folder they land in
+gets `trusted.aufs_ng.impure` so listings show it too.
 
 A writable layer that cannot store xattrs still works. Copied files just get
 a new inode number once the kernel drops them from its cache, and the log
@@ -135,8 +137,9 @@ This is new code, not a driver hardened by two decades of real-world use.
 Also, some `aufs` features are intentionally out of scope:
 
 - **Pseudo-links (`plink`)** — hard-linking (not to be confused with
-  symlinking) a file that comes from a layer (module) still works, just
-  makes a full copy behind the scenes instead of a true link.
+  symlinking) a file that comes from a layer (module) makes a true link in
+  the writable layer, but other names the file has inside the layer may
+  later show the layer's version.
 - **Directory-rename metadata (`dirren`)** — renaming a folder that comes
   from a layer still works, just slower (a copy instead of an instant
   rename) for large folders.

@@ -977,12 +977,9 @@ static struct aufsng_entry *aufsng_dyn_prep_repoint(struct aufsng_fs *pfs,
 		 * DEAD upper is passed as none: it has no inode to read a
 		 * marker from, and a lower is about to serve the object.
 		 */
-		if (aufsng_upper_claims_origin(pfs,
-					    upper_alive ? upper : NULL,
-					    &ns.name))
-			found = aufsng_find_origin_ex(AUFSNG_E(parent),
-						   &ns.name, layer,
-						   inode->i_mode, &origin);
+		found = aufsng_upper_origin(pfs, upper_alive ? upper : NULL,
+					 parent, AUFSNG_E(parent), &ns.name,
+					 layer, inode->i_mode, &origin);
 		revert_creds(old_cred);
 		release_dentry_name_snapshot(&ns);
 		dput(parent);

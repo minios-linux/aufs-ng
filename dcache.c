@@ -182,11 +182,22 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 	percpu_down_read(&pfs->dyn_lock);
 	oe = AUFSNG_I_E(inode);
 
-	if (!stamp_hit && reval && pupper) {
+	if (pupper && (upper || (!stamp_hit && reval))) {
 		this = aufsng_lookup_once(aufsng_upper_mnt(pfs), pupper, name,
 				       &wh);
 		if (IS_ERR(this))
 			goto out;	/* error: keep the dentry, re-probe later */
+		if (this && upper && d_inode(this) == d_inode(upper)) {
+			dput(this);
+			goto out_stamp;
+		}
+		if (stamp_hit) {
+			dput(this);
+			wh = 0;
+		}
+	}
+
+	if (!stamp_hit && reval && pupper) {
 		if (wh) {
 			ret = 0;	/* whited out: the name is deleted now */
 			goto out;
@@ -221,8 +232,11 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 				 * Open-coded for directories above so a
 				 * failed probe can keep the dentry.
 				 */
+				struct dentry *parent = dget_parent(dentry);
+
 				adopt = aufsng_upper_claims_origin(pfs, this,
-								name);
+								parent, name);
+				dput(parent);
 			}
 			if (adopt)
 				ret = aufsng_dyn_adopt_upper(inode,

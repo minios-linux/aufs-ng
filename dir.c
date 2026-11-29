@@ -14,6 +14,7 @@
  */
 
 #include <linux/fs.h>
+#include <linux/xattr.h>
 #include <linux/namei.h>
 #include <linux/mount.h>
 #include <linux/cred.h>
@@ -474,6 +475,29 @@ int aufsng_symlink(AUFSNG_IDMAP *idmap, struct inode *dir,
 	return aufsng_create_object(dentry, &a);
 }
 
+static void aufsng_unmark_impure(struct aufsng_fs *pfs,
+				 struct dentry *upperdir)
+{
+	vfs_removexattr(mnt_idmap(aufsng_upper_mnt(pfs)), upperdir,
+			AUFSNG_XATTR_IMPURE);
+}
+
+static bool aufsng_mark_impure(struct aufsng_fs *pfs, struct dentry *upper,
+			     struct dentry *upperdir)
+{
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	int err;
+
+	if (vfs_getxattr(idmap, upper, AUFSNG_XATTR_ORIGIN, NULL, 0) <= 0)
+		return false;
+	err = vfs_setxattr(idmap, upperdir, AUFSNG_XATTR_IMPURE, "y", 1,
+			   XATTR_CREATE);
+	if (err && err != -EEXIST)
+		pr_warn_once("aufs (aufs-ng): rw branch cannot hold the impure marker (%d); readdir may report a stale inode number for links and renamed files\n",
+			     err);
+	return !err;
+}
+
 /*
  * Hardlink @old to @new.  AUFS uses pseudo-links when the names would
  * land in different branches; that is out of scope here, so aufs-ng
@@ -490,6 +514,7 @@ int aufsng_link(struct dentry *old, struct inode *dir, struct dentry *new)
 	struct inode *inode;
 	char whtmpbuf[NAME_MAX + 1];
 	struct qstr whtmp;
+	bool marked = false;
 	int parked = 0;
 	int err;
 
@@ -515,6 +540,8 @@ int aufsng_link(struct dentry *old, struct inode *dir, struct dentry *new)
 		err = -ESTALE;
 		goto out_creds;
 	}
+
+	marked = aufsng_mark_impure(pfs, oldupper, pupper);
 
 	parked = aufsng_park_whiteout(pfs, pupper, &new->d_name,
 				   &whtmp, whtmpbuf);
@@ -547,6 +574,8 @@ out_unpark:
 		aufsng_unpark_whiteout(pfs, pupper, &new->d_name, &whtmp,
 				    err != 0);
 out_creds:
+	if (err && marked)
+		aufsng_unmark_impure(pfs, pupper);
 	revert_creds(old_cred);
 	put_cred(create_cred);
 out_write:
@@ -853,6 +882,7 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 	bool replace_dir = d_is_positive(new) && d_is_dir(new);
 	char whtmpbuf[NAME_MAX + 1];
 	struct qstr whtmp;
+	bool marked = false;
 	int parked = 0;
 	int covered, covered_new;
 	int err;
@@ -932,6 +962,8 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 		err = -ESTALE;
 		goto out;
 	}
+
+	marked = aufsng_mark_impure(pfs, oldupper, newupperdir);
 
 	/*
 	 * A stale ".wh.<newname>" would keep hiding the name after this
@@ -1038,7 +1070,6 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 			aufsng_dyn_shed_upper(victim);
 	}
 
-	/* the copy-up marker is per-name: a rename stops matching it */
 	atomic64_inc(&AUFSNG_I(olddir)->version);
 	if (newdir != olddir)
 		atomic64_inc(&AUFSNG_I(newdir)->version);
@@ -1051,6 +1082,8 @@ out_unpark:
 		aufsng_unpark_whiteout(pfs, newupperdir, &new->d_name, &whtmp,
 				    err != 0);
 out:
+	if (err && marked)
+		aufsng_unmark_impure(pfs, newupperdir);
 	percpu_up_read(&pfs->dyn_lock);
 	revert_creds(old_cred);
 	mnt_drop_write(aufsng_upper_mnt(pfs));

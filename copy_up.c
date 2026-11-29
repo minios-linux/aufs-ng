@@ -180,37 +180,23 @@ out:
 }
 
 /*
- * Record on @upper that the lower called @name is its copy-up origin.
  * Best effort: a branch that will not hold the xattr just loses a
  * stable st_ino across eviction, which beats failing the copy-up.
  * Warned once, since the condition is per rw branch.
  */
 static void aufsng_mark_origin(struct aufsng_fs *pfs, struct dentry *upper,
-			    const struct qstr *name)
+			    const struct qstr *origin)
 {
 	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
-	int err = vfs_setxattr(idmap, upper, AUFSNG_XATTR_ORIGIN,
-			       name->name, name->len, 0);
+	int err;
 
+	if (!origin->len)
+		return;
+	err = vfs_setxattr(idmap, upper, AUFSNG_XATTR_ORIGIN, origin->name,
+			   origin->len, 0);
 	if (err)
 		pr_warn_once("aufs (aufs-ng): rw branch cannot hold the copy-up marker (%d); copied-up files get a fresh st_ino when their dentry is evicted\n",
 			     err);
-}
-
-/*
- * Was @upper copied up under @name?  The stored name scopes an
- * inode-wide xattr to one name, so a second link or a renamed name
- * does not match.  A value too big for @buf fails the compare.
- */
-bool aufsng_has_origin(struct aufsng_fs *pfs, struct dentry *upper,
-		    const struct qstr *name)
-{
-	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
-	char buf[NAME_MAX];
-	ssize_t len;
-
-	len = vfs_getxattr(idmap, upper, AUFSNG_XATTR_ORIGIN, buf, sizeof(buf));
-	return len == name->len && !memcmp(buf, name->name, len);
 }
 
 static int aufsng_set_attr_from(struct aufsng_fs *pfs, struct dentry *upper,
@@ -492,6 +478,7 @@ out_drop:
  */
 static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
 				      const struct qstr *name,
+				      const struct qstr *origin,
 				      const struct path *lowerpath,
 				      struct dentry *pupper,
 				      struct dentry *work)
@@ -517,7 +504,7 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
 		return err;
 
 	/* before the rename: the name never appears unmarked */
-	aufsng_mark_origin(pfs, work, name);
+	aufsng_mark_origin(pfs, work, origin);
 
 	/*
 	 * No whiteout can sit at the target: the name was visible to the
@@ -558,6 +545,7 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
  */
 static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 					  const struct qstr *name,
+					  const struct qstr *origin,
 					  const struct path *lowerpath,
 					  struct dentry *pupper,
 					  struct kstat *stat)
@@ -613,7 +601,7 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 		err = aufsng_set_attr_from(pfs, upper, stat);
 	/* Directories are keyed by their merged stack; a marker is never read */
 	if (!err && !S_ISDIR(stat->mode))
-		aufsng_mark_origin(pfs, upper, name);
+		aufsng_mark_origin(pfs, upper, origin);
 	if (!err)
 		aufsng_copy_fileattr(pfs, lowerpath, upper);
 	if (err) {
@@ -658,6 +646,8 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	struct dentry *upper;
 	struct dentry *work = NULL;
 	struct name_snapshot ns;
+	struct qstr origin;
+	char *opath = NULL;
 	char tmpbuf[32];
 	struct qstr tmpq;
 	int err;
@@ -734,6 +724,16 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	 * unlink an unrelated object.
 	 */
 	take_dentry_name_snapshot(&ns, dentry);
+	origin = QSTR_LEN(NULL, 0);
+	if (!S_ISDIR(stat.mode)) {
+		opath = __getname();
+		if (opath) {
+			char *p = aufsng_origin_path(parent, &ns.name, opath);
+
+			if (!IS_ERR(p))
+				origin = QSTR_LEN(p, strlen(p));
+		}
+	}
 
 	/* sb_writers ranks before oi->lock, as in every mutation path */
 	err = mnt_want_write(aufsng_upper_mnt(pfs));
@@ -773,15 +773,15 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	}
 
 	if (work) {
-		err = aufsng_copy_up_commit_regular(pfs, &ns.name, &lowerpath,
-						 pupper, work);
+		err = aufsng_copy_up_commit_regular(pfs, &ns.name, &origin,
+						 &lowerpath, pupper, work);
 		if (err)
 			goto out;
 		upper = work;
 		work = NULL;	/* committed: live under the real name now */
 	} else {
-		upper = aufsng_copy_up_inplace(pfs, &ns.name, &lowerpath, pupper,
-					    &stat);
+		upper = aufsng_copy_up_inplace(pfs, &ns.name, &origin,
+					    &lowerpath, pupper, &stat);
 		if (IS_ERR(upper)) {
 			err = PTR_ERR(upper);
 			goto out;
@@ -805,6 +805,8 @@ out_tmp:
 		aufsng_discard_tmp(pfs, pupper, &tmpq, tmpbuf);
 		dput(work);
 	}
+	if (opath)
+		__putname(opath);
 	release_dentry_name_snapshot(&ns);
 out_path:
 	path_put(&lowerpath);

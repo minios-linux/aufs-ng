@@ -43,19 +43,11 @@
 #define AUFSNG_WH_MODE		0444
 
 /*
- * The one piece of bookkeeping AUFS keeps in xino tables instead: an
- * xattr copy-up sets on an upper non-directory, holding the NAME it
- * was copied up under.
- *
  * A union inode is keyed by that lower so st_ino survives copy-up and
  * eviction, and only a real copy-up may claim the link.  A file that
  * merely shares a name - created over a whiteout, or renamed onto it -
  * is an independent object with its own identity; guessing from the
  * name handed it the deleted file's inode, ETXTBSY included.
- *
- * Storing the NAME is what makes a per-inode xattr answer a per-NAME
- * question: link(2) and rename give the inode names it was never
- * copied up under, and both then simply stop matching.
  *
  * "trusted." keeps it from unprivileged users; inode.c hides it from
  * the union so it never leaks into a listing or a cp -a.
@@ -63,6 +55,7 @@
 #define AUFSNG_XATTR_PFX	"trusted.aufs_ng."
 #define AUFSNG_XATTR_ORIGIN	AUFSNG_XATTR_PFX "origin"
 #define AUFSNG_XATTR_PROTATTR	AUFSNG_XATTR_PFX "protattr"
+#define AUFSNG_XATTR_IMPURE	AUFSNG_XATTR_PFX "impure"
 
 enum aufsng_br_perm {
 	AUFSNG_BR_RW,
@@ -580,7 +573,25 @@ static inline int aufsng_find_origin(struct aufsng_entry *poe,
 }
 int aufsng_lower_covers(struct inode *dir, const struct qstr *name);
 bool aufsng_upper_claims_origin(struct aufsng_fs *pfs, struct dentry *upper,
-			     const struct qstr *name);
+			     struct dentry *parent, const struct qstr *name);
+
+enum {
+	AUFSNG_ORIGIN_NONE,
+	AUFSNG_ORIGIN_HERE,
+	AUFSNG_ORIGIN_AWAY,
+};
+
+char *aufsng_origin_path(struct dentry *parent, const struct qstr *name,
+		      char *buf);
+int aufsng_origin_kind(struct aufsng_fs *pfs, struct dentry *upper,
+		    struct dentry *parent, const struct qstr *name,
+		    const struct aufsng_layer *skip_layer, umode_t mode,
+		    struct aufsng_path *out);
+int aufsng_upper_origin(struct aufsng_fs *pfs, struct dentry *upper,
+		     struct dentry *parent, struct aufsng_entry *poe,
+		     const struct qstr *name,
+		     const struct aufsng_layer *skip_layer, umode_t mode,
+		     struct aufsng_path *out);
 
 /* inode.c */
 extern const struct inode_operations aufsng_dir_inode_operations;
@@ -594,8 +605,6 @@ struct posix_acl *aufsng_get_acl_path(const struct path *path, int type,
 /* copy_up.c */
 int aufsng_copy_up(struct dentry *dentry);
 struct dentry *aufsng_copy_up_upper(struct dentry *dentry);
-bool aufsng_has_origin(struct aufsng_fs *pfs, struct dentry *upper,
-		    const struct qstr *name);
 unsigned int aufsng_read_protattr(struct aufsng_fs *pfs, struct dentry *upper);
 
 /* dir.c */

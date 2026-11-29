@@ -15,7 +15,7 @@ guest_main() {
 	$M tmpfs tmpfs /mnt
 	$M sysfs sysfs /sys
 
-	N=0; TOTAL=179; PASS=0; FAIL=0
+	N=0; TOTAL=188; PASS=0; FAIL=0
 	ok()  { N=$((N+1)); PASS=$((PASS+1))
 		printf '%d/%d - %s... \033[1;32mPASSED\033[0m\n' "$N" "$TOTAL" "$1"; }
 	bad() { N=$((N+1)); FAIL=$((FAIL+1))
@@ -573,9 +573,6 @@ for e in os.scandir(sys.argv[1]):
 		&& ok "readdir's d_ino agrees with stat on an opaque dir" \
 		|| bad "readdir's d_ino agrees with stat on an opaque dir ($(dino $U opqdir) vs $(stat -c %i $U/opqdir))"
 
-	# the marker records the NAME it was copied up under, which is what
-	# scopes a per-inode xattr to one name: moving a copied-up file onto
-	# a name a lower also provides must not hand it that lower's identity
 	echo lower-mvt > $L1/mvtarget
 	echo lower-mvs > $L1/mvsrc
 	ino_mvt=$(stat -c %i $U/mvtarget)
@@ -595,6 +592,43 @@ for e in os.scandir(sys.argv[1]):
 	drop_caches
 	checkfail "a link onto a lower's name keeps its own identity" \
 		same_ino $U/lnname "$ino_lnn"
+
+	echo lower-hl > $L1/hlsrc
+	ln $U/hlsrc $U/hlsame
+	mkdir $U/hlnew
+	ln $U/hlsrc $U/hlnew/hlother
+	ino_hl=$(stat -c %i $U/hlsrc)
+	check "a link to a layer file has the same st_ino" \
+		same_ino $U/hlsame "$ino_hl"
+	drop_caches
+	check "a link to a layer file has the same st_ino after a cache drop" \
+		same_ino $U/hlsame "$ino_hl"
+	check "a link in another folder has the same st_ino after a cache drop" \
+		same_ino $U/hlnew/hlother "$ino_hl"
+	[ "$(dino $U hlsame)" = "$ino_hl" ] \
+		&& ok "readdir's d_ino agrees with stat on a link" \
+		|| bad "readdir's d_ino agrees with stat on a link ($(dino $U hlsame) vs $ino_hl)"
+	[ "$(dino $U/hlnew hlother)" = "$ino_hl" ] \
+		&& ok "readdir's d_ino agrees with stat on a link in a new folder" \
+		|| bad "readdir's d_ino agrees with stat on a link in a new folder ($(dino $U/hlnew hlother) vs $ino_hl)"
+	[ "$(find $U -maxdepth 2 -samefile $U/hlsrc | wc -l)" = 3 ] \
+		&& ok "find -samefile sees every name of a link" \
+		|| bad "find -samefile sees every name of a link ($(find $U -maxdepth 2 -samefile $U/hlsrc | wc -l))"
+	rm $U/hlsrc
+	drop_caches
+	check "a link keeps its st_ino after the first name is deleted" \
+		same_ino $U/hlsame "$ino_hl"
+
+	echo lower-mvk > $L1/mvkeep
+	ino_mvk=$(stat -c %i $U/mvkeep)
+	echo copied-up > $U/mvkeep
+	mv $U/mvkeep $U/hlnew/mvkept
+	drop_caches
+	check "a renamed copied-up file keeps its st_ino after a cache drop" \
+		same_ino $U/hlnew/mvkept "$ino_mvk"
+	[ "$(dino $U/hlnew mvkept)" = "$ino_mvk" ] \
+		&& ok "readdir's d_ino agrees with stat on a renamed file" \
+		|| bad "readdir's d_ino agrees with stat on a renamed file ($(dino $U/hlnew mvkept) vs $ino_mvk)"
 
 	# a lower whose file has two names: the shared union inode stays
 	# reachable through the sibling, so the delete cannot retire it -
@@ -625,6 +659,8 @@ for e in os.scandir(sys.argv[1]):
 
 	rm -rf $L1/opqdir $W/opqdir $W/.wh.opqdir
 	rm -f $L1/cumark $L1/mvtarget $L1/mvsrc $L1/lnname $L1/lnsrc
+	rm -f $L1/hlsrc $L1/mvkeep $W/hlsame $W/.wh.hlsrc $W/.wh.mvkeep
+	rm -rf $W/hlnew
 	rm -f $L1/bin/hardrun $L1/bin/hardsib $L1/bin/mvold
 	rm -f $W/cumark $W/mvtarget $W/lnname $W/lnsrc $W/.wh.lnname
 	rm -f $W/bin/hardrun $W/bin/mvold $W/bin/.wh.hardrun
