@@ -156,10 +156,10 @@ int aufsng_find_origin_ex(struct aufsng_entry *poe, const struct qstr *name,
 }
 
 /*
- * The per-level merge rule, in ONE place: walk @poe's lowers from
- * @from for @name, append every visible DIRECTORY to @m's stack, and
- * stop where the merged view ends - a whiteout, a same-named
- * non-directory, or an opaque directory.  @skip is ignored entirely.
+ * The per-level merge rule, in ONE place: walk @poe's lowers for
+ * @name, append every visible DIRECTORY to @m's stack, and stop where
+ * the merged view ends - a whiteout, a same-named non-directory, or an
+ * opaque directory.  @skip is ignored entirely.
  *
  * Both stack builders come through here - lookup and the
  * branch-removal tail merge - so a pinned directory and a fresh lookup
@@ -167,22 +167,20 @@ int aufsng_find_origin_ex(struct aufsng_entry *poe, const struct qstr *name,
  * it wants the FIRST provider, not a merged stack.)
  *
  * @m->oe is allocated on the first hit, so an all-negative lookup
- * allocates nothing.  A caller appending to its own stack passes it in
- * @m->oe with @m->n set, having reserved room for the rest of @poe.
- * @m->allow_top_nondir lets a non-directory be the whole stack when
- * nothing precedes it; a rebuilt directory stack never wants that.
+ * allocates nothing.  @m->allow_top_nondir lets a non-directory be
+ * the whole stack when nothing precedes it; a rebuilt directory stack
+ * never wants that.
  *
- * 0 or negative errno; either way the caller publishes @m->n into
- * @m->oe->numlower, so freeing the entry drops exactly what was taken
- * here.  Caller holds pfs->dyn_lock, under creator credentials.
+ * 0 or negative errno; either way @m->oe->numlower counts what was
+ * taken here, so freeing the entry drops exactly that.  Caller holds
+ * pfs->dyn_lock, under creator credentials.
  */
 int aufsng_merge_dirs(struct aufsng_merge *m, struct aufsng_entry *poe,
-		   unsigned int from, const struct qstr *name,
-		   const struct aufsng_layer *skip)
+		   const struct qstr *name, const struct aufsng_layer *skip)
 {
 	unsigned int i;
 
-	for (i = from; poe && i < poe->numlower; i++) {
+	for (i = 0; poe && i < poe->numlower; i++) {
 		struct aufsng_path *lower = &poe->lowerstack[i];
 		struct dentry *this;
 		int wh = 0, opq;
@@ -206,22 +204,18 @@ int aufsng_merge_dirs(struct aufsng_merge *m, struct aufsng_entry *poe,
 			}
 			m->oe->numlower = 0;
 		}
-		if (!d_is_dir(this)) {
-			if (m->allow_top_nondir && !m->n) {
-				m->oe->lowerstack[m->n].layer = lower->layer;
-				m->oe->lowerstack[m->n].dentry = this;
-				m->oe->lowerstack[m->n].mnt = mntget(lower->mnt);
-				m->n++;
-			} else {
-				dput(this);
-			}
+		if (!d_is_dir(this) &&
+		    (!m->allow_top_nondir || m->oe->numlower)) {
+			dput(this);
 			m->stop = lower->layer;
 			return 0;
 		}
-		m->oe->lowerstack[m->n].layer = lower->layer;
-		m->oe->lowerstack[m->n].dentry = this;
-		m->oe->lowerstack[m->n].mnt = mntget(lower->mnt);
-		m->n++;
+		aufsng_path_set(&m->oe->lowerstack[m->oe->numlower++],
+				lower->layer, this, lower->mnt);
+		if (!d_is_dir(this)) {
+			m->stop = lower->layer;
+			return 0;
+		}
 
 		/* On the last branch the opaque verdict changes nothing */
 		if (i + 1 >= poe->numlower)
@@ -376,9 +370,7 @@ static int aufsng_find_origin_at(struct super_block *sb, const char *path,
 			break;
 		}
 		q = QSTR_LEN(s, slash - s);
-		err = aufsng_merge_dirs(&m, poe, 0, &q, skip_layer);
-		if (m.oe)
-			m.oe->numlower = m.n;
+		err = aufsng_merge_dirs(&m, poe, &q, skip_layer);
 		aufsng_free_entry(walk);
 		walk = poe = m.oe;
 		if (err || !poe || !poe->numlower)
@@ -715,10 +707,8 @@ struct dentry *aufsng_lookup(struct inode *dir, struct dentry *dentry,
 		 */
 		struct aufsng_merge m = { .allow_top_nondir = !upper };
 
-		err = aufsng_merge_dirs(&m, poe, 0, &dentry->d_name, NULL);
+		err = aufsng_merge_dirs(&m, poe, &dentry->d_name, NULL);
 		oe = m.oe;
-		if (oe)
-			oe->numlower = m.n;
 		if (err)
 			goto out;
 		stop = m.stop;
@@ -770,7 +760,6 @@ const char *aufsng_get_link(struct dentry *dentry, struct inode *inode,
 			 struct delayed_call *done)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
-	const struct cred *old_cred;
 	struct path realpath;
 	const char *link;
 
@@ -788,9 +777,8 @@ const char *aufsng_get_link(struct dentry *dentry, struct inode *inode,
 	 * them), and those must see the mounter, not the caller - the
 	 * union already vetted the caller against its own inode.
 	 */
-	old_cred = override_creds(pfs->creator_cred);
-	link = vfs_get_link(realpath.dentry, done);
-	revert_creds(old_cred);
+	scoped_with_creds(pfs->creator_cred)
+		link = vfs_get_link(realpath.dentry, done);
 
 	return link;
 }

@@ -171,8 +171,8 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 	pupper = aufsng_upperdentry(dir);
 	stamp = aufsng_reval_stamp(pfs, dir);
 	gen = atomic_long_read(&pfs->branch_gen);
-	stamp_hit = (unsigned long)READ_ONCE(dentry->d_fsdata) == stamp;
-	gen_hit = READ_ONCE(dentry->d_time) == gen;
+	stamp_hit = aufsng_reval_stamp_hit(dentry, stamp);
+	gen_hit = aufsng_reval_gen_hit(dentry, gen);
 	if (stamp_hit && gen_hit)
 		return 1;
 	if (flags & LOOKUP_RCU)

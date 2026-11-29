@@ -119,6 +119,12 @@ static int aufsng_remove_whiteout(struct aufsng_fs *pfs,
  * occupant means EEXIST.  A stale whiteout is the caller's business:
  * it parks it first, so a failed create can restore it.
  */
+static void aufsng_dir_changed(struct inode *dir)
+{
+	atomic64_inc(&AUFSNG_I(dir)->version);
+	aufsng_copyattr(dir);
+}
+
 struct dentry *aufsng_create_slot(struct dentry *upperdir,
 			       const struct qstr *name)
 {
@@ -131,6 +137,42 @@ struct dentry *aufsng_create_slot(struct dentry *upperdir,
 
 	end_dirop(slot);
 	return ERR_PTR(-EEXIST);
+}
+
+struct dentry *aufsng_make_object(AUFSNG_IDMAP *idmap,
+				  struct dentry *upperdir,
+				  const struct qstr *name, umode_t mode,
+				  dev_t rdev, const char *link)
+{
+	struct inode *dir = d_inode(upperdir);
+	struct dentry *slot, *made;
+	int err;
+
+	slot = aufsng_create_slot(upperdir, name);
+	if (IS_ERR(slot))
+		return slot;
+
+	switch (mode & S_IFMT) {
+	case S_IFREG:
+		err = vfs_create(idmap, slot, mode, NULL);
+		break;
+	case S_IFDIR:
+		made = vfs_mkdir(idmap, dir, slot, mode, NULL);
+		if (IS_ERR(made))
+			return made;
+		slot = made;
+		err = 0;
+		break;
+	case S_IFLNK:
+		err = vfs_symlink(idmap, dir, slot, link, NULL);
+		break;
+	default:
+		err = vfs_mknod(idmap, dir, slot, mode, rdev, NULL);
+		break;
+	}
+	made = err ? ERR_PTR(err) : dget(slot);
+	end_dirop(slot);
+	return made;
 }
 
 /*
@@ -214,7 +256,7 @@ static atomic_t aufsng_whtmp_seq = ATOMIC_INIT(0);
  * one definition of the parked-entry format, inside the ".wh..wh."
  * namespace so lookup and readdir never show it.
  */
-static void aufsng_whtmp_name(char *buf, struct qstr *tmp)
+void aufsng_whtmp_name(char *buf, struct qstr *tmp)
 {
 	*tmp = QSTR_LEN(buf, snprintf(buf, NAME_MAX + 1, ".wh..wh.tmp.%u",
 				      atomic_inc_return(&aufsng_whtmp_seq)));
@@ -293,7 +335,7 @@ static int aufsng_create_object(struct dentry *dentry,
 	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	const struct cred *old_cred;
 	struct cred *create_cred = NULL;
-	struct dentry *pupper, *slot, *upper, *made;
+	struct dentry *pupper, *upper;
 	struct aufsng_entry *oe;
 	struct inode *inode;
 	bool is_dir = (a->mode & S_IFMT) == S_IFDIR;
@@ -338,15 +380,12 @@ static int aufsng_create_object(struct dentry *dentry,
 	if (is_dir) {
 		struct aufsng_merge m = { .allow_top_nondir = true };
 
-		err = aufsng_merge_dirs(&m, AUFSNG_I_E(dir), 0,
-					&dentry->d_name, NULL);
-		if (m.oe) {
-			m.oe->numlower = m.n;
-			aufsng_free_entry(m.oe);
-		}
+		err = aufsng_merge_dirs(&m, AUFSNG_I_E(dir), &dentry->d_name,
+					NULL);
+		hides_lower = m.oe && m.oe->numlower;
+		aufsng_free_entry(m.oe);
 		if (err)
 			goto out_creds;
-		hides_lower = m.n > 0;
 		if (!hides_lower)
 			stop = m.stop;
 	}
@@ -358,42 +397,12 @@ static int aufsng_create_object(struct dentry *dentry,
 		goto out_creds;
 	}
 
-	slot = aufsng_create_slot(pupper, &dentry->d_name);
-	if (IS_ERR(slot)) {
-		err = PTR_ERR(slot);
+	upper = aufsng_make_object(idmap, pupper, &dentry->d_name, a->mode,
+				   a->rdev, a->link);
+	if (IS_ERR(upper)) {
+		err = PTR_ERR(upper);
 		goto out_unpark;
 	}
-
-	switch (a->mode & S_IFMT) {
-	case S_IFREG:
-		err = vfs_create(idmap, slot, a->mode, NULL);
-		break;
-	case S_IFDIR:
-		made = vfs_mkdir(idmap, d_inode(pupper), slot, a->mode, NULL);
-		if (IS_ERR(made)) {
-			/* vfs_mkdir consumed the dentry and the lock */
-			err = PTR_ERR(made);
-			goto out_unpark;
-		}
-		slot = made;
-		err = 0;
-		break;
-	case S_IFLNK:
-		err = vfs_symlink(idmap, d_inode(pupper), slot, a->link,
-				  NULL);
-		break;
-	default:
-		err = vfs_mknod(idmap, d_inode(pupper), slot, a->mode,
-				a->rdev, NULL);
-		break;
-	}
-	if (err) {
-		end_dirop(slot);
-		goto out_unpark;
-	}
-
-	upper = dget(slot);
-	end_dirop(slot);
 
 	if (hides_lower) {
 		err = aufsng_mark_diropq(pfs, upper);
@@ -418,8 +427,7 @@ static int aufsng_create_object(struct dentry *dentry,
 	}
 	d_instantiate(dentry, inode);
 
-	atomic64_inc(&AUFSNG_I(dir)->version);
-	aufsng_copyattr(dir);
+	aufsng_dir_changed(dir);
 	goto out_unpark;
 
 out_remove:
@@ -488,7 +496,8 @@ static bool aufsng_mark_impure(struct aufsng_fs *pfs, struct dentry *upper,
 	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	int err;
 
-	if (vfs_getxattr(idmap, upper, AUFSNG_XATTR_ORIGIN, NULL, 0) <= 0)
+	if (vfs_getxattr(idmap, upper, AUFSNG_XATTR_ORIGIN, NULL, 0) <= 0 ||
+	    vfs_getxattr(idmap, upperdir, AUFSNG_XATTR_IMPURE, NULL, 0) > 0)
 		return false;
 	err = vfs_setxattr(idmap, upperdir, AUFSNG_XATTR_IMPURE, "y", 1,
 			   XATTR_CREATE);
@@ -496,6 +505,20 @@ static bool aufsng_mark_impure(struct aufsng_fs *pfs, struct dentry *upper,
 		pr_warn_once("aufs (aufs-ng): rw branch cannot hold the impure marker (%d); readdir may report a stale inode number for links and renamed files\n",
 			     err);
 	return !err;
+}
+
+static int aufsng_link_name(struct aufsng_fs *pfs, struct dentry *upper,
+			    struct dentry *upperdir, const struct qstr *name)
+{
+	struct dentry *slot = aufsng_create_slot(upperdir, name);
+	int err;
+
+	if (IS_ERR(slot))
+		return PTR_ERR(slot);
+	err = vfs_link(upper, mnt_idmap(aufsng_upper_mnt(pfs)),
+		       d_inode(upperdir), slot, NULL);
+	end_dirop(slot);
+	return err;
 }
 
 /*
@@ -507,10 +530,9 @@ int aufsng_link(struct dentry *old, struct inode *dir, struct dentry *new)
 {
 	struct dentry *parent = new->d_parent;
 	struct aufsng_fs *pfs = AUFSNG_FS(old->d_sb);
-	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	const struct cred *old_cred;
 	struct cred *create_cred = NULL;
-	struct dentry *pupper, *oldupper, *slot;
+	struct dentry *pupper, *oldupper;
 	struct inode *inode;
 	char whtmpbuf[NAME_MAX + 1];
 	struct qstr whtmp;
@@ -550,14 +572,7 @@ int aufsng_link(struct dentry *old, struct inode *dir, struct dentry *new)
 		goto out_creds;
 	}
 
-	slot = aufsng_create_slot(pupper, &new->d_name);
-	if (IS_ERR(slot)) {
-		err = PTR_ERR(slot);
-		goto out_unpark;
-	}
-
-	err = vfs_link(oldupper, idmap, d_inode(pupper), slot, NULL);
-	end_dirop(slot);
+	err = aufsng_link_name(pfs, oldupper, pupper, &new->d_name);
 	if (err)
 		goto out_unpark;
 
@@ -565,8 +580,7 @@ int aufsng_link(struct dentry *old, struct inode *dir, struct dentry *new)
 	ihold(inode);
 	d_instantiate(new, inode);
 
-	atomic64_inc(&AUFSNG_I(dir)->version);
-	aufsng_copyattr(dir);
+	aufsng_dir_changed(dir);
 	aufsng_copyattr(inode);
 
 out_unpark:
@@ -789,8 +803,7 @@ again:
 
 	shed = aufsng_name_gone(inode, is_dir, real_removed, upper);
 
-	atomic64_inc(&AUFSNG_I(dir)->version);
-	aufsng_copyattr(dir);
+	aufsng_dir_changed(dir);
 
 out:
 	mutex_unlock(&oi->lock);
@@ -831,20 +844,6 @@ static int aufsng_rename_undo(struct aufsng_fs *pfs, struct dentry *oldupperdir,
 	if (!err)
 		err = aufsng_branch_rename(pfs, newupperdir, &new->d_name,
 					oldupperdir, &old->d_name);
-	return err;
-}
-
-static int aufsng_link_name(struct aufsng_fs *pfs, struct dentry *upper,
-			    struct dentry *upperdir, const struct qstr *name)
-{
-	struct dentry *slot = aufsng_create_slot(upperdir, name);
-	int err;
-
-	if (IS_ERR(slot))
-		return PTR_ERR(slot);
-	err = vfs_link(upper, mnt_idmap(aufsng_upper_mnt(pfs)),
-		       d_inode(upperdir), slot, NULL);
-	end_dirop(slot);
 	return err;
 }
 
@@ -1070,12 +1069,9 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
 			aufsng_dyn_shed_upper(victim);
 	}
 
-	atomic64_inc(&AUFSNG_I(olddir)->version);
+	aufsng_dir_changed(olddir);
 	if (newdir != olddir)
-		atomic64_inc(&AUFSNG_I(newdir)->version);
-	aufsng_copyattr(olddir);
-	if (newdir != olddir)
-		aufsng_copyattr(newdir);
+		aufsng_dir_changed(newdir);
 
 out_unpark:
 	if (parked)

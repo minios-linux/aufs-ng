@@ -40,7 +40,7 @@ struct aufsng_entry *aufsng_alloc_entry(unsigned int numlower)
 	return oe;
 }
 
-static void aufsng_stack_put(struct aufsng_path *stack, unsigned int n)
+void aufsng_stack_put(struct aufsng_path *stack, unsigned int n)
 {
 	unsigned int i;
 
@@ -97,13 +97,12 @@ struct aufsng_entry *aufsng_entry_prepend(struct aufsng_entry *cur,
 
 	if (!neu)
 		return NULL;
-	neu->lowerstack[0].layer = layer;
-	neu->lowerstack[0].dentry = dget(dentry);
-	neu->lowerstack[0].mnt = mntget(mnt);
+	aufsng_path_set(&neu->lowerstack[0], layer, dget(dentry), mnt);
 	for (i = 0; i < base_n; i++) {
-		neu->lowerstack[i + 1] = cur->lowerstack[i];
-		dget(neu->lowerstack[i + 1].dentry);
-		mntget(neu->lowerstack[i + 1].mnt);
+		struct aufsng_path *p = &cur->lowerstack[i];
+
+		aufsng_path_set(&neu->lowerstack[i + 1], p->layer,
+				dget(p->dentry), p->mnt);
 	}
 	return neu;
 }
@@ -122,6 +121,7 @@ static struct inode *aufsng_alloc_inode(struct super_block *sb)
 	oi->cache = NULL;
 	oi->dyn_parked = NULL;
 	oi->protflags = 0;
+	oi->cache_building = false;
 	atomic64_set(&oi->version, 0);
 	mutex_init(&oi->lock);
 
@@ -216,6 +216,27 @@ static int aufsng_show_options(struct seq_file *m, struct dentry *dentry)
 	return 0;
 }
 
+void aufsng_layer_set_paths(struct aufsng_layer *layer, char *name,
+			    const struct path *path, char *abs_path,
+			    enum aufsng_br_perm perm)
+{
+	layer->path = name;
+	layer->user_path = *path;
+	path_get(&layer->user_path);
+	layer->abs_path = abs_path;
+	layer->perm = perm;
+}
+
+enum aufsng_br_perm aufsng_lower_perm(const char *name,
+				      enum aufsng_br_perm perm)
+{
+	if (perm != AUFSNG_BR_RW)
+		return perm;
+	pr_warn("aufs (aufs-ng): branch '%s' declared rw but only the first branch is writable; using ro\n",
+		name);
+	return AUFSNG_BR_RO;
+}
+
 void aufsng_layer_put_paths(struct aufsng_layer *layer)
 {
 	kfree(layer->path);
@@ -247,14 +268,10 @@ struct aufsng_layer *aufsng_layer_reserve(struct aufsng_fs *pfs,
 	if (idx >= pfs->numlayer_cap) {
 		cap = min_t(unsigned int, max(2 * pfs->numlayer_cap, idx + 1),
 			    AUFSNG_MAXBRANCH);
-		/* kvcalloc: a table at the ceiling is past kmalloc's comfort */
-		layers = kvcalloc(cap, sizeof(*layers), GFP_KERNEL);
+		layers = kvrealloc(pfs->layers, cap * sizeof(*layers),
+				   GFP_KERNEL | __GFP_ZERO);
 		if (!layers)
 			return ERR_PTR(-ENOMEM);
-		if (pfs->layers)
-			memcpy(layers, pfs->layers,
-			       pfs->numlayer_cap * sizeof(*layers));
-		kvfree(pfs->layers);
 		pfs->layers = layers;
 		pfs->numlayer_cap = cap;
 	}
@@ -392,8 +409,9 @@ int aufsng_check_overlap(struct aufsng_fs *pfs, struct dentry *dentry,
 	for (i = 0; i < pfs->numlayer; i++) {
 		struct vfsmount *mnt = pfs->layers[i]->mnt;
 
-		if (mnt && (is_subdir(dentry, mnt->mnt_root) ||
-			    is_subdir(mnt->mnt_root, dentry))) {
+		if (mnt && mnt->mnt_sb == dentry->d_sb &&
+		    (is_subdir(dentry, mnt->mnt_root) ||
+		     is_subdir(mnt->mnt_root, dentry))) {
 			pr_err("aufs: %s overlaps an existing branch\n", name);
 			return -EINVAL;
 		}
@@ -549,16 +567,12 @@ int aufsng_fill_super(struct super_block *sb, struct fs_context *fc)
 			mnt->mnt_flags |= MNT_READONLY | MNT_NOATIME;
 
 		layer->mnt = mnt;
-		layer->path = ctx->br[i].name;
+		aufsng_layer_set_paths(layer, ctx->br[i].name, &ctx->br[i].path,
+				       aufsng_abs_path(&ctx->br[i].path),
+				       i ? aufsng_lower_perm(ctx->br[i].name,
+							     ctx->br[i].perm) :
+					   ctx->br[i].perm);
 		ctx->br[i].name = NULL;
-		layer->user_path = ctx->br[i].path;
-		path_get(&layer->user_path);
-		layer->abs_path = aufsng_abs_path(&layer->user_path);
-		layer->perm = i && ctx->br[i].perm == AUFSNG_BR_RW ?
-			      AUFSNG_BR_RO : ctx->br[i].perm;
-		if (i > 0 && ctx->br[i].perm == AUFSNG_BR_RW)
-			pr_warn("aufs (aufs-ng): branch '%s' declared rw but only the first branch is writable; using ro\n",
-				layer->path);
 		pfs->numlayer++;
 	}
 	pfs->upper = pfs->layers[0];
@@ -579,9 +593,8 @@ int aufsng_fill_super(struct super_block *sb, struct fs_context *fc)
 	for (i = 1; i < pfs->numlayer; i++) {
 		struct aufsng_layer *layer = pfs->layers[i];
 
-		oe->lowerstack[i - 1].layer = layer;
-		oe->lowerstack[i - 1].dentry = dget(layer->mnt->mnt_root);
-		oe->lowerstack[i - 1].mnt = mntget(layer->mnt);
+		aufsng_path_set(&oe->lowerstack[i - 1], layer,
+				dget(layer->mnt->mnt_root), layer->mnt);
 	}
 
 	root_inode = new_inode(sb);

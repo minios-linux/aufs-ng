@@ -156,6 +156,7 @@ struct aufsng_inode {
 	struct aufsng_dyn_parked *dyn_parked;
 	atomic64_t version;		/* merged readdir cache validity */
 	unsigned int protflags;
+	bool cache_building;
 	/* synchronize copy up and more */
 	struct mutex lock;
 	struct inode vfs_inode;
@@ -210,12 +211,24 @@ static inline void aufsng_store_reval_stamps(struct dentry *dentry,
 	WRITE_ONCE(dentry->d_time, gen);
 }
 
+static inline bool aufsng_reval_stamp_hit(struct dentry *dentry,
+					  unsigned long stamp)
+{
+	return (unsigned long)READ_ONCE(dentry->d_fsdata) == stamp;
+}
+
+static inline bool aufsng_reval_gen_hit(struct dentry *dentry,
+					unsigned long gen)
+{
+	return READ_ONCE(dentry->d_time) == gen;
+}
+
 static inline bool aufsng_reval_stamps_match(struct dentry *dentry,
 					     unsigned long stamp,
 					     unsigned long gen)
 {
-	return (unsigned long)READ_ONCE(dentry->d_fsdata) == stamp &&
-	       READ_ONCE(dentry->d_time) == gen;
+	return aufsng_reval_stamp_hit(dentry, stamp) &&
+	       aufsng_reval_gen_hit(dentry, gen);
 }
 
 static inline struct vfsmount *aufsng_upper_mnt(struct aufsng_fs *pfs)
@@ -260,6 +273,15 @@ static inline struct inode *aufsng_hash_key(const struct aufsng_entry *oe,
 	return upper ? d_inode(upper) : NULL;
 }
 
+static inline void aufsng_path_set(struct aufsng_path *p,
+				   struct aufsng_layer *layer,
+				   struct dentry *dentry, struct vfsmount *mnt)
+{
+	p->layer = layer;
+	p->dentry = dentry;
+	p->mnt = mntget(mnt);
+}
+
 static inline void aufsng_path_real(struct inode *inode, struct path *path)
 {
 	struct dentry *upper = aufsng_upperdentry(inode);
@@ -297,12 +319,6 @@ static inline void aufsng_path_real_get(struct inode *inode,
 	aufsng_path_real(inode, path);
 	path_get(path);
 	rcu_read_unlock();
-}
-
-static inline void aufsng_path_real_put(struct inode *inode,
-					struct path *path)
-{
-	path_put(path);
 }
 
 /* aufsng_path_real() owns the lockless upper/stack read protocol */
@@ -501,6 +517,7 @@ int aufsng_dyn_reconfigure(struct fs_context *fc);
 /* super.c */
 struct aufsng_entry *aufsng_alloc_entry(unsigned int numlower);
 void aufsng_free_entry(struct aufsng_entry *oe);
+void aufsng_stack_put(struct aufsng_path *stack, unsigned int n);
 struct aufsng_entry *aufsng_entry_from_origin(int found,
 					struct aufsng_path *origin);
 struct aufsng_entry *aufsng_entry_prepend(struct aufsng_entry *cur,
@@ -515,6 +532,11 @@ int aufsng_check_overlap(struct aufsng_fs *pfs, struct dentry *dentry,
 		      const char *name);
 struct aufsng_layer *aufsng_layer_reserve(struct aufsng_fs *pfs,
 					  unsigned int idx);
+void aufsng_layer_set_paths(struct aufsng_layer *layer, char *name,
+			    const struct path *path, char *abs_path,
+			    enum aufsng_br_perm perm);
+enum aufsng_br_perm aufsng_lower_perm(const char *name,
+				      enum aufsng_br_perm perm);
 void aufsng_layer_put_paths(struct aufsng_layer *layer);
 int aufsng_grow_array(void **arr, size_t *cap, size_t need, size_t elemsize,
 		   gfp_t gfp);
@@ -556,14 +578,12 @@ int aufsng_find_origin_ex(struct aufsng_entry *poe, const struct qstr *name,
 /* in-progress merged stack; see aufsng_merge_dirs() */
 struct aufsng_merge {
 	struct aufsng_entry *oe;	/* lazily allocated when NULL */
-	unsigned int n;			/* entries filled so far */
 	const struct aufsng_layer *stop;
 	bool allow_top_nondir;
 };
 
 int aufsng_merge_dirs(struct aufsng_merge *m, struct aufsng_entry *poe,
-		   unsigned int from, const struct qstr *name,
-		   const struct aufsng_layer *skip);
+		   const struct qstr *name, const struct aufsng_layer *skip);
 
 static inline int aufsng_find_origin(struct aufsng_entry *poe,
 				  const struct qstr *name,
@@ -607,6 +627,7 @@ int aufsng_copy_up(struct dentry *dentry);
 int aufsng_copy_up_size(struct dentry *dentry, loff_t max_size);
 struct dentry *aufsng_copy_up_upper(struct dentry *dentry);
 unsigned int aufsng_read_protattr(struct aufsng_fs *pfs, struct dentry *upper);
+void aufsng_publish_upper(struct inode *inode, struct dentry *upper);
 
 /* dir.c */
 int aufsng_create(AUFSNG_IDMAP *idmap, struct inode *dir,
@@ -627,6 +648,11 @@ int aufsng_remove_object(struct aufsng_fs *pfs, struct dentry *upperdir,
 		      const struct qstr *name, bool is_dir);
 struct dentry *aufsng_create_slot(struct dentry *upperdir,
 			       const struct qstr *name);
+void aufsng_whtmp_name(char *buf, struct qstr *tmp);
+struct dentry *aufsng_make_object(AUFSNG_IDMAP *idmap,
+				  struct dentry *upperdir,
+				  const struct qstr *name, umode_t mode,
+				  dev_t rdev, const char *link);
 
 /* dcache.c */
 extern const struct dentry_operations aufsng_dentry_operations;

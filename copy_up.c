@@ -22,10 +22,8 @@
 #include <linux/security.h>
 #include "aufsng.h"
 
-static atomic_t aufsng_tmpfile_seq = ATOMIC_INIT(0);
-
 /*
- * Discard the ".wh..wh.pxu" temp of a failed copy-up.  With no write
+ * Discard the hidden temp of a failed copy-up.  With no write
  * access left it cannot be removed at all and stays until a
  * clear_whiteouts sweep, so log it.  One policy for both failure paths.
  */
@@ -236,17 +234,15 @@ static int aufsng_set_attr_from(struct aufsng_fs *pfs, struct dentry *upper,
 
 unsigned int aufsng_read_protattr(struct aufsng_fs *pfs, struct dentry *upper)
 {
-	const struct cred *old_cred;
 	unsigned int flags = 0;
 	char buf[4];
 	ssize_t len, i;
 
 	if (!upper || !d_is_dir(upper))
 		return 0;
-	old_cred = override_creds(pfs->creator_cred);
-	len = vfs_getxattr(mnt_idmap(aufsng_upper_mnt(pfs)), upper,
-			   AUFSNG_XATTR_PROTATTR, buf, sizeof(buf));
-	revert_creds(old_cred);
+	scoped_with_creds(pfs->creator_cred)
+		len = vfs_getxattr(mnt_idmap(aufsng_upper_mnt(pfs)), upper,
+				   AUFSNG_XATTR_PROTATTR, buf, sizeof(buf));
 	for (i = 0; i < len; i++) {
 		if (buf[i] == 'a')
 			flags |= S_APPEND;
@@ -254,6 +250,16 @@ unsigned int aufsng_read_protattr(struct aufsng_fs *pfs, struct dentry *upper)
 			flags |= S_IMMUTABLE;
 	}
 	return flags;
+}
+
+void aufsng_publish_upper(struct inode *inode, struct dentry *upper)
+{
+	struct aufsng_inode *oi = AUFSNG_I(inode);
+
+	WRITE_ONCE(oi->protflags,
+		   aufsng_read_protattr(AUFSNG_FS(inode->i_sb), upper));
+	WRITE_ONCE(oi->upperdentry, upper);
+	aufsng_copyattr(inode);
 }
 
 static void aufsng_set_protattr(struct aufsng_fs *pfs, struct dentry *upper,
@@ -438,20 +444,12 @@ static struct dentry *aufsng_copy_up_prep_regular(struct aufsng_fs *pfs,
 	 * failing this file's copy-up for good.
 	 */
 	for (tries = 0; ; tries++) {
-		snprintf(tmpbuf, 32, ".wh..wh.pxu%u",
-			 atomic_inc_return(&aufsng_tmpfile_seq));
-		*tmp = QSTR(tmpbuf);
-
-		work = start_creating_noperm(pupper, tmp);
-		if (IS_ERR(work))
-			goto out_drop;
-		if (!d_is_positive(work))
+		aufsng_whtmp_name(tmpbuf, tmp);
+		work = aufsng_create_slot(pupper, tmp);
+		if (!IS_ERR(work))
 			break;
-		end_dirop(work);
-		if (tries >= 16) {
-			work = ERR_PTR(-EEXIST);
+		if (PTR_ERR(work) != -EEXIST || tries >= 16)
 			goto out_drop;
-		}
 	}
 	err = vfs_create(idmap, work, S_IFREG | 0600, NULL);
 	if (err) {
@@ -555,7 +553,7 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 					  struct kstat *stat)
 {
 	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
-	struct dentry *slot, *upper = NULL;
+	struct dentry *upper;
 	DEFINE_DELAYED_CALL(done);
 	const char *link = NULL;
 	int err;
@@ -566,39 +564,11 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 			return ERR_CAST(link);
 	}
 
-	slot = aufsng_create_slot(pupper, name);
-	if (IS_ERR(slot)) {
-		do_delayed_call(&done);
-		return slot;
-	}
-
-	switch (stat->mode & S_IFMT) {
-	case S_IFDIR:
-		upper = vfs_mkdir(idmap, d_inode(pupper), slot,
-				  stat->mode, NULL);
-		if (IS_ERR(upper)) {
-			/* vfs_mkdir consumed the dentry and the lock */
-			do_delayed_call(&done);
-			return upper;
-		}
-		slot = upper;
-		break;
-	case S_IFLNK:
-		err = vfs_symlink(idmap, d_inode(pupper), slot, link, NULL);
-		if (err)
-			goto out_end;
-		break;
-	default:
-		err = vfs_mknod(idmap, d_inode(pupper), slot, stat->mode,
-				stat->rdev, NULL);
-		if (err)
-			goto out_end;
-		break;
-	}
-
-	upper = dget(slot);
-	end_dirop(slot);
+	upper = aufsng_make_object(idmap, pupper, name, stat->mode, stat->rdev,
+				   link);
 	do_delayed_call(&done);
+	if (IS_ERR(upper))
+		return upper;
 
 	err = aufsng_copy_xattr(pfs, lowerpath, upper, &stat->mode);
 	if (!err)
@@ -628,11 +598,6 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 		return ERR_PTR(rerr ? -EIO : err);
 	}
 	return upper;
-
-out_end:
-	end_dirop(slot);
-	do_delayed_call(&done);
-	return ERR_PTR(err);
 }
 
 /* copy up one object whose parent already has an upper dir */
@@ -652,7 +617,7 @@ static int aufsng_copy_up_one(struct dentry *dentry, loff_t max_size)
 	struct name_snapshot ns;
 	struct qstr origin;
 	char *opath = NULL;
-	char tmpbuf[32];
+	char tmpbuf[NAME_MAX + 1];
 	struct qstr tmpq;
 	int err;
 
@@ -793,9 +758,7 @@ static int aufsng_copy_up_one(struct dentry *dentry, loff_t max_size)
 		}
 	}
 
-	WRITE_ONCE(oi->protflags, aufsng_read_protattr(pfs, upper));
-	WRITE_ONCE(oi->upperdentry, upper);
-	aufsng_copyattr(inode);
+	aufsng_publish_upper(inode, upper);
 out:
 	mutex_unlock(&oi->lock);
 	/* a temp that was not committed (failure or lost race) goes away */

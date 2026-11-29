@@ -57,7 +57,7 @@ static int aufsng_open(struct inode *inode, struct file *file)
 	aufsng_path_real_get(inode, &realpath);
 	realfile = backing_file_open(file, file->f_flags, &realpath,
 				     pfs->creator_cred);
-	aufsng_path_real_put(inode, &realpath);
+	path_put(&realpath);
 	if (IS_ERR(realfile))
 		return PTR_ERR(realfile);
 
@@ -270,7 +270,6 @@ static long aufsng_fallocate(struct file *file, int mode, loff_t offset,
 {
 	struct inode *inode = file_inode(file);
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
-	const struct cred *old_cred;
 	long ret;
 
 	/*
@@ -289,9 +288,8 @@ static long aufsng_fallocate(struct file *file, int mode, loff_t offset,
 		inode_unlock(inode);
 		return ret;
 	}
-	old_cred = override_creds(pfs->creator_cred);
-	ret = vfs_fallocate(file->private_data, mode, offset, len);
-	revert_creds(old_cred);
+	scoped_with_creds(pfs->creator_cred)
+		ret = vfs_fallocate(file->private_data, mode, offset, len);
 	if (!ret)
 		aufsng_copyattr_from(inode, file_inode(file->private_data));
 	inode_unlock(inode);

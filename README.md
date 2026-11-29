@@ -7,8 +7,8 @@ patch, nothing outside this directory.
 
 It registers with the kernel as filesystem type **`aufs`** (not `aufs-ng`)
 and speaks `aufs`'s own mount option grammar and on-disk whiteout format, so
-that any script issuing original `aufs` `mount`/`remount` commands should
-work (see [usage](#usage) below).
+scripts issuing original `aufs` `mount`/`remount` commands should work (see
+[usage](#usage) below).
 
 It also carries over one of `aufs`'s defining abilities: layers can be
 added to or removed from the union while it's mounted, with no unmount
@@ -47,15 +47,14 @@ benchmarks.
   table to write.
 - **Copy-up** — `aufs` copies file data through a page-at-a-time
   buffer; `aufs-ng` moves it with in-kernel splice, faster for large
-  files. Sparse files stay sparse, and on a shared btrfs or XFS the copy
-  shares data blocks.
+  files.
 
 **RAM**
 
 - `aufs` attaches a lock-carrying tracking structure to every cached
   dentry, inode and open file, and maintains inode-number tables on
   disk; `aufs-ng` tracks inodes only, so a warm system holds the union
-  in roughly a third of the memory.
+  in less memory.
 
 ## Usage
 
@@ -65,10 +64,8 @@ mount -o remount,add=1:/path/to/layer=ro aufs /union   # add a layer
 mount -o remount,del=/path/to/layer aufs /union        # remove it
 ```
 
-A layer can be added or removed while the union is mounted, which is what
-lets a live distro load and unload modules on a running system. A new one
-goes on top of the read-only layers, so it wins over the older ones. There
-is no preset limit on how many (up to 32767).
+Only `add=1:` is supported: the new layer goes on top of the read-only
+ones, so it wins over the older ones. Up to 32767 layers.
 
 Each layer is `rw` (writable, first layer only) or `ro`/`rr` (read-only).
 A later layer asking for `rw` is accepted but stays read-only, with a note
@@ -97,14 +94,12 @@ Removing a layer works even while a file it provides is open, unless that
 file is memory-mapped: the open file keeps working until it is closed, and
 new lookups find another layer. The same goes for something deleted through
 the union but still held open, a folder in use as a working directory
-included. Pinned directory inode generations do not block layer removal when
-another branch still provides the directory; fresh lookups keep using the
-canonical cached generation.
+included. A folder in use that only the removed layer provides is first
+copied to the writable layer.
 
 ## On-disk format
 
-Identical to `aufs`, byte for byte, so tools that read or write a layer
-directly keep working. A deleted name that a lower layer still provides is
+Same as `aufs`, so tools that read or write a layer directly keep working. A deleted name that a lower layer still provides is
 covered by a file called `.wh.<name>`; a folder that hides everything below
 it carries `.wh..wh..opq`. Files named `.wh..wh.*` can show up inside a
 layer while an operation runs; they never appear in the union, and leftovers
@@ -125,7 +120,7 @@ gets `trusted.aufs_ng.impure` so listings show it too.
 
 A writable layer that cannot store xattrs still works. Copied files just get
 a new inode number once the kernel drops them from its cache, and the log
-says so once. (`OverlayFS` refuses to mount at all.)
+says so once.
 
 POSIX ACLs are enforced and kept on copy-up. If the writable layer can't
 store them, the copy's group bits are cut so it never grants more than the
@@ -141,8 +136,8 @@ Also, some `aufs` features are intentionally out of scope:
   the writable layer, but other names the file has inside the layer may
   later show the layer's version.
 - **Directory-rename metadata (`dirren`)** — renaming a folder that comes
-  from a layer still works, just slower (a copy instead of an instant
-  rename) for large folders.
+  from a layer fails with `EXDEV`, so `mv` copies it instead: slower for
+  large folders.
 - **`shwh`** (flattening layers into one) — no built-in way to merge a
   stack of read-only layers into one clean image.
 - **RDU** (readdir speed-up helper) — no userspace listing accelerator;
@@ -158,8 +153,7 @@ Also, some `aufs` features are intentionally out of scope:
 
 ## Building (64-bit only)
 
-To integrate into a kernel source tree (any anchor line in `fs/Kconfig`/
-`fs/Makefile` works; the `OverlayFS` entry is just a convenient, stable one):
+To integrate into a kernel source tree:
 
 ```sh
 git clone https://github.com/fulalas/aufs-ng fs/aufs-ng
@@ -168,7 +162,7 @@ sed -i '/obj-\$(CONFIG_OVERLAY_FS)\s*+= overlayfs\//a obj-$(CONFIG_AUFSNG_FS)\t+
 echo "CONFIG_AUFSNG_FS=y" >> .config
 ```
 
-Then build the kernel as usual. 
+Then build the kernel as usual.
 
 For a live-boot system it's recommended to use `CONFIG_AUFSNG_FS=y` (instead
 of `CONFIG_AUFSNG_FS=m`) because the filesystem is mounted before any

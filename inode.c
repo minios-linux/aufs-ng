@@ -22,15 +22,13 @@ static int aufsng_getattr(AUFSNG_IDMAP *idmap, const struct path *path,
 {
 	struct inode *inode = d_inode(path->dentry);
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
-	const struct cred *old_cred;
 	struct path realpath;
 	int err;
 
 	aufsng_path_real_get(inode, &realpath);
-	old_cred = override_creds(pfs->creator_cred);
-	err = vfs_getattr(&realpath, stat, request_mask, flags);
-	revert_creds(old_cred);
-	aufsng_path_real_put(inode, &realpath);
+	scoped_with_creds(pfs->creator_cred)
+		err = vfs_getattr(&realpath, stat, request_mask, flags);
+	path_put(&realpath);
 	if (err)
 		return err;
 
@@ -60,12 +58,38 @@ static int aufsng_getattr(AUFSNG_IDMAP *idmap, const struct path *path,
 	return 0;
 }
 
+static struct dentry *aufsng_upper_begin(struct dentry *dentry)
+{
+	struct aufsng_fs *pfs = AUFSNG_FS(dentry->d_sb);
+	struct dentry *upper;
+	int err;
+
+	upper = aufsng_copy_up_upper(dentry);
+	if (IS_ERR(upper))
+		return upper;
+	err = mnt_want_write(aufsng_upper_mnt(pfs));
+	if (err) {
+		dput(upper);
+		return ERR_PTR(err);
+	}
+	return upper;
+}
+
+static int aufsng_upper_end(struct inode *inode, struct dentry *upper,
+			    int err)
+{
+	if (!err)
+		aufsng_copyattr_from(inode, d_inode(upper));
+	mnt_drop_write(aufsng_upper_mnt(AUFSNG_FS(inode->i_sb)));
+	dput(upper);
+	return err;
+}
+
 static int aufsng_setattr(AUFSNG_IDMAP *idmap, struct dentry *dentry,
 		       struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
-	const struct cred *old_cred;
 	struct inode *winode = NULL;
 	struct dentry *upper;
 	int err;
@@ -75,8 +99,7 @@ static int aufsng_setattr(AUFSNG_IDMAP *idmap, struct dentry *dentry,
 	if (err)
 		return err;
 
-	/* pinned: a concurrent shed-upper heal must not NULL it under us */
-	upper = aufsng_copy_up_upper(dentry);
+	upper = aufsng_upper_begin(dentry);
 	if (IS_ERR(upper))
 		return PTR_ERR(upper);
 
@@ -88,18 +111,8 @@ static int aufsng_setattr(AUFSNG_IDMAP *idmap, struct dentry *dentry,
 	if (attr->ia_valid & ATTR_SIZE) {
 		winode = d_inode(upper);
 		err = get_write_access(winode);
-		if (err) {
-			dput(upper);
-			return err;
-		}
-	}
-
-	err = mnt_want_write(aufsng_upper_mnt(pfs));
-	if (err) {
-		if (winode)
-			put_write_access(winode);
-		dput(upper);
-		return err;
+		if (err)
+			return aufsng_upper_end(inode, upper, err);
 	}
 
 	/*
@@ -116,20 +129,16 @@ static int aufsng_setattr(AUFSNG_IDMAP *idmap, struct dentry *dentry,
 
 	attr->ia_valid &= ~(ATTR_FILE | ATTR_OPEN);
 
-	old_cred = override_creds(pfs->creator_cred);
-	inode_lock(d_inode(upper));
-	err = notify_change(mnt_idmap(aufsng_upper_mnt(pfs)), upper, attr, NULL);
-	inode_unlock(d_inode(upper));
-	revert_creds(old_cred);
+	scoped_with_creds(pfs->creator_cred) {
+		inode_lock(d_inode(upper));
+		err = notify_change(mnt_idmap(aufsng_upper_mnt(pfs)), upper,
+				    attr, NULL);
+		inode_unlock(d_inode(upper));
+	}
 
-	if (!err)
-		aufsng_copyattr_from(inode, d_inode(upper));
-
-	mnt_drop_write(aufsng_upper_mnt(pfs));
 	if (winode)
 		put_write_access(winode);
-	dput(upper);
-	return err;
+	return aufsng_upper_end(inode, upper, err);
 }
 
 /*
@@ -150,16 +159,14 @@ static ssize_t aufsng_listxattr(struct dentry *dentry, char *list, size_t size)
 {
 	struct inode *inode = d_inode(dentry);
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
-	const struct cred *old_cred;
 	struct path realpath;
 	char *from, *to, *end;
 	ssize_t res;
 
 	aufsng_path_real_get(inode, &realpath);
-	old_cred = override_creds(pfs->creator_cred);
-	res = vfs_listxattr(realpath.dentry, list, size);
-	revert_creds(old_cred);
-	aufsng_path_real_put(inode, &realpath);
+	scoped_with_creds(pfs->creator_cred)
+		res = vfs_listxattr(realpath.dentry, list, size);
+	path_put(&realpath);
 	/* A size probe may over-report; the VFS expects an upper bound */
 	if (res <= 0 || !list)
 		return res;
@@ -182,7 +189,6 @@ static int aufsng_xattr_get(const struct xattr_handler *handler,
 			 const char *name, void *buffer, size_t size)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
-	const struct cred *old_cred;
 	struct path realpath;
 	int res;
 
@@ -190,11 +196,10 @@ static int aufsng_xattr_get(const struct xattr_handler *handler,
 		return -ENODATA;
 
 	aufsng_path_real_get(inode, &realpath);
-	old_cred = override_creds(pfs->creator_cred);
-	res = vfs_getxattr(mnt_idmap(realpath.mnt), realpath.dentry, name,
-			   buffer, size);
-	revert_creds(old_cred);
-	aufsng_path_real_put(inode, &realpath);
+	scoped_with_creds(pfs->creator_cred)
+		res = vfs_getxattr(mnt_idmap(realpath.mnt), realpath.dentry,
+				   name, buffer, size);
+	path_put(&realpath);
 	return res;
 }
 
@@ -205,7 +210,6 @@ static int aufsng_xattr_set(const struct xattr_handler *handler,
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
 	AUFSNG_IDMAP *upper_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
-	const struct cred *old_cred;
 	struct dentry *upper;
 	int err;
 
@@ -213,31 +217,18 @@ static int aufsng_xattr_set(const struct xattr_handler *handler,
 	if (aufsng_is_private_xattr(name))
 		return -EPERM;
 
-	/* pinned: a concurrent shed-upper heal must not NULL it under us */
-	upper = aufsng_copy_up_upper(dentry);
+	upper = aufsng_upper_begin(dentry);
 	if (IS_ERR(upper))
 		return PTR_ERR(upper);
 
-	err = mnt_want_write(aufsng_upper_mnt(pfs));
-	if (err) {
-		dput(upper);
-		return err;
+	scoped_with_creds(pfs->creator_cred) {
+		if (value)
+			err = vfs_setxattr(upper_idmap, upper, name, value,
+					   size, flags);
+		else
+			err = vfs_removexattr(upper_idmap, upper, name);
 	}
-
-	old_cred = override_creds(pfs->creator_cred);
-	if (value)
-		err = vfs_setxattr(upper_idmap, upper, name, value, size,
-				   flags);
-	else
-		err = vfs_removexattr(upper_idmap, upper, name);
-	revert_creds(old_cred);
-
-	if (!err)
-		aufsng_copyattr_from(inode, d_inode(upper));
-
-	mnt_drop_write(aufsng_upper_mnt(pfs));
-	dput(upper);
-	return err;
+	return aufsng_upper_end(inode, upper, err);
 }
 
 static const struct xattr_handler aufsng_all_xattr_handler = {
@@ -298,17 +289,15 @@ static struct posix_acl *aufsng_do_get_acl(struct inode *inode, int type,
 					   bool noperm)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
-	const struct cred *old_cred;
 	struct posix_acl *acl = NULL;
 	struct path realpath;
 
 	aufsng_path_real_get(inode, &realpath);
 	if (realpath.dentry) {
-		old_cred = override_creds(pfs->creator_cred);
-		acl = aufsng_get_acl_path(&realpath, type, noperm);
-		revert_creds(old_cred);
+		scoped_with_creds(pfs->creator_cred)
+			acl = aufsng_get_acl_path(&realpath, type, noperm);
 	}
-	aufsng_path_real_put(inode, &realpath);
+	path_put(&realpath);
 	return acl;
 }
 
@@ -345,7 +334,6 @@ static int aufsng_set_acl(AUFSNG_IDMAP *idmap, struct dentry *dentry,
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
 	AUFSNG_IDMAP *upper_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	const char *name = posix_acl_xattr_name(type);
-	const struct cred *old_cred;
 	struct dentry *upper;
 	bool kill_sgid;
 	int err;
@@ -367,28 +355,17 @@ static int aufsng_set_acl(AUFSNG_IDMAP *idmap, struct dentry *dentry,
 		    !in_group_or_capable(idmap, inode,
 					 i_gid_into_vfsgid(idmap, inode));
 
-	upper = aufsng_copy_up_upper(dentry);
+	upper = aufsng_upper_begin(dentry);
 	if (IS_ERR(upper))
 		return PTR_ERR(upper);
 
-	err = mnt_want_write(aufsng_upper_mnt(pfs));
-	if (err) {
-		dput(upper);
-		return err;
+	scoped_with_creds(pfs->creator_cred) {
+		if (acl)
+			err = vfs_set_acl(upper_idmap, upper, name, acl);
+		else
+			err = vfs_remove_acl(upper_idmap, upper, name);
 	}
-
-	old_cred = override_creds(pfs->creator_cred);
-	if (acl)
-		err = vfs_set_acl(upper_idmap, upper, name, acl);
-	else
-		err = vfs_remove_acl(upper_idmap, upper, name);
-	revert_creds(old_cred);
-
-	if (!err)
-		aufsng_copyattr_from(inode, d_inode(upper));
-
-	mnt_drop_write(aufsng_upper_mnt(pfs));
-	dput(upper);
+	err = aufsng_upper_end(inode, upper, err);
 	if (!err && kill_sgid) {
 		struct iattr attr = { .ia_valid = ATTR_KILL_SGID };
 

@@ -109,10 +109,7 @@ static bool aufsng_dyn_park_upper(struct aufsng_inode *oi, struct inode *inode,
 	if (!pk)
 		return false;
 	aufsng_dyn_park_fill(oi, pk, NULL, oi->upperdentry, NULL);
-	WRITE_ONCE(oi->protflags, aufsng_read_protattr(AUFSNG_FS(inode->i_sb),
-						       new_upper));
-	WRITE_ONCE(oi->upperdentry, new_upper ? dget(new_upper) : NULL);
-	aufsng_copyattr(inode);
+	aufsng_publish_upper(inode, new_upper ? dget(new_upper) : NULL);
 	atomic64_inc(&oi->version);
 	return true;
 }
@@ -159,12 +156,7 @@ bool aufsng_dyn_adopt_upper(struct inode *inode, struct dentry *lowerdentry,
 		goto out;
 
 	if (!oi->upperdentry) {
-		WRITE_ONCE(oi->protflags,
-			   aufsng_read_protattr(AUFSNG_FS(inode->i_sb),
-						upperdentry));
-		WRITE_ONCE(oi->upperdentry, dget(upperdentry));
-		/* the upper is the authoritative real object now */
-		aufsng_copyattr(inode);
+		aufsng_publish_upper(inode, dget(upperdentry));
 		ok = true;
 	} else if (d_inode(oi->upperdentry) == d_inode(upperdentry)) {
 		ok = true;
@@ -434,7 +426,7 @@ static struct dentry *aufsng_dyn_resolve_step(struct aufsng_fs *pfs,
 	struct dentry *pupper = aufsng_upperdentry(punion);
 	struct dentry *child = NULL;
 	struct name_snapshot ns;
-	int wh;
+	int wh = 0;
 
 	/*
 	 * Upper masking, as lookup enforces it level by level: an opaque
@@ -464,19 +456,12 @@ static struct dentry *aufsng_dyn_resolve_step(struct aufsng_fs *pfs,
 	 * so with no upper the object is gone from the union.  A probe
 	 * error skips instead, keeping the pre-add view.
 	 */
-	if (aufsng_check_key(pbase))
-		goto out;
-	wh = aufsng_check_whiteout(mnt, pbase, &ns.name);
-	if (wh) {
-		if (wh == 1)
-			*hidden = true;
-		goto out;
-	}
-
-	child = lookup_one_positive_unlocked(mnt_idmap(mnt), &ns.name, pbase);
+	child = aufsng_lookup_once(mnt, pbase, &ns.name, &wh);
+	if (wh)
+		*hidden = true;
 	if (IS_ERR(child)) {
 		child = NULL;
-	} else if (!d_is_dir(child)) {
+	} else if (child && !d_is_dir(child)) {
 		/*
 		 * A same-named non-directory ends the merge at itself: a
 		 * lower-only directory is shadowed, as if deleted.
@@ -564,6 +549,7 @@ static struct dentry *aufsng_dyn_resolve_lower(struct aufsng_fs *pfs,
  * holds dyn_lock(write).
  */
 static struct aufsng_entry *aufsng_dyn_prep_splice(struct aufsng_fs *pfs,
+					     struct aufsng_splice_memo *memo,
 					     struct inode *inode,
 					     struct dentry *nd,
 					     struct aufsng_layer *layer)
@@ -575,7 +561,7 @@ static struct aufsng_entry *aufsng_dyn_prep_splice(struct aufsng_fs *pfs,
 	int opq;
 
 	if (upper) {
-		opq = aufsng_check_diropq(aufsng_upper_mnt(pfs), upper);
+		opq = aufsng_memo_diropq(pfs, memo, upper);
 		if (opq < 0)
 			return ERR_PTR(opq);
 		if (opq)
@@ -702,7 +688,8 @@ static void aufsng_dyn_splice_cached(struct aufsng_fs *pfs, struct super_block *
 		} else {
 			if (!nd)
 				continue;
-			neu = aufsng_dyn_prep_splice(pfs, dirs[i], nd, layer);
+			neu = aufsng_dyn_prep_splice(pfs, memo, dirs[i], nd,
+						     layer);
 			dput(nd);
 			if (IS_ERR_OR_NULL(neu))
 				continue;
@@ -713,7 +700,6 @@ static void aufsng_dyn_splice_cached(struct aufsng_fs *pfs, struct super_block *
 			continue;
 		}
 		aufsng_dyn_commit_rebuild(dirs[i], neu, pk, retired);
-		aufsng_dyn_drop_neg_children(dirs[i]);
 	}
 
 	aufsng_memo_free(memo);
@@ -805,11 +791,7 @@ int aufsng_dyn_add_branch(struct super_block *sb, const char *name,
 
 	layer->mnt = mnt;
 	pfs->namelen = min(pfs->namelen, namelen);
-	layer->path = dup_name;
-	layer->user_path = *path;
-	path_get(&layer->user_path);
-	layer->abs_path = abs_path;
-	layer->perm = perm == AUFSNG_BR_RW ? AUFSNG_BR_RO : perm;
+	aufsng_layer_set_paths(layer, dup_name, path, abs_path, perm);
 	if (idx == pfs->numlayer)
 		pfs->numlayer++;
 
@@ -858,6 +840,12 @@ struct aufsng_dyn_scan {
 	unsigned int nr_busy;
 	u64 busy_ino;
 };
+
+static void aufsng_dyn_scan_drop(struct aufsng_dyn_scan *scan)
+{
+	while (scan->nr)
+		iput(scan->pinned[--scan->nr]);
+}
 
 static bool aufsng_entry_has_layer(struct aufsng_entry *oe,
 				const struct aufsng_layer *layer)
@@ -918,6 +906,13 @@ static bool aufsng_dyn_has_survivor(struct inode *inode,
 	return false;
 }
 
+static bool aufsng_dyn_needs_copy_up(struct inode *inode,
+				     const struct aufsng_layer *layer)
+{
+	return S_ISDIR(inode->i_mode) && !aufsng_dyn_dir_gone(inode) &&
+	       !aufsng_dyn_has_survivor(inode, layer);
+}
+
 /*
  * Is @inode's object on @layer memory-mapped?  Checked on the BACKING
  * inode: mmap goes through backing_file_mmap, which links the vma into
@@ -975,20 +970,20 @@ static struct aufsng_entry *aufsng_dyn_prep_repoint(struct aufsng_fs *pfs,
 	alias = d_find_alias(inode);
 	if (alias) {
 		struct dentry *parent = dget_parent(alias);
-		const struct cred *old_cred;
 		struct name_snapshot ns;
 
 		take_dentry_name_snapshot(&ns, alias);
-		old_cred = override_creds(pfs->creator_cred);
 		/*
 		 * The gate a fresh lookup applies, so the two agree.  A
 		 * DEAD upper is passed as none: it has no inode to read a
 		 * marker from, and a lower is about to serve the object.
 		 */
-		found = aufsng_upper_origin(pfs, upper_alive ? upper : NULL,
-					 parent, AUFSNG_E(parent), &ns.name,
-					 layer, inode->i_mode, &origin);
-		revert_creds(old_cred);
+		scoped_with_creds(pfs->creator_cred)
+			found = aufsng_upper_origin(pfs,
+						    upper_alive ? upper : NULL,
+						    parent, AUFSNG_E(parent),
+						    &ns.name, layer,
+						    inode->i_mode, &origin);
 		release_dentry_name_snapshot(&ns);
 		dput(parent);
 		dput(alias);
@@ -1047,9 +1042,7 @@ static int aufsng_dyn_scan_branch(struct super_block *sb,
 	evict_inodes(sb);
 
 	/* a fresh pass (retry loop): drop the previous one's collection */
-	for (i = 0; i < scan->nr; i++)
-		iput(scan->pinned[i]);
-	scan->nr = 0;
+	aufsng_dyn_scan_drop(scan);
 	scan->nr_busy = 0;
 	scan->busy_ino = 0;
 	spin_lock(&sb->s_inode_list_lock);
@@ -1125,9 +1118,7 @@ static int aufsng_dyn_copy_up_dirs(struct aufsng_dyn_scan *scan,
 		struct inode *inode = scan->pinned[i];
 		struct dentry *alias;
 
-		if (!S_ISDIR(inode->i_mode) ||
-		    aufsng_dyn_dir_gone(inode) ||
-		    aufsng_dyn_has_survivor(inode, layer))
+		if (!aufsng_dyn_needs_copy_up(inode, layer))
 			continue;
 		alias = d_find_alias(inode);
 		if (!alias)
@@ -1148,16 +1139,14 @@ static struct aufsng_entry *aufsng_dyn_remerge(struct aufsng_fs *pfs,
 	struct dentry *upper = aufsng_upperdentry(d_inode(alias));
 	struct aufsng_entry *poe = NULL, *oe;
 	struct aufsng_merge m = {};
-	const struct cred *old_cred;
 	struct name_snapshot ns;
 	struct dentry *parent;
 	unsigned int j;
 	int err;
 
 	if (upper) {
-		old_cred = override_creds(pfs->creator_cred);
-		err = aufsng_check_diropq(aufsng_upper_mnt(pfs), upper);
-		revert_creds(old_cred);
+		scoped_with_creds(pfs->creator_cred)
+			err = aufsng_check_diropq(aufsng_upper_mnt(pfs), upper);
 		if (err < 0)
 			return ERR_PTR(err);
 		if (err)
@@ -1175,15 +1164,12 @@ static struct aufsng_entry *aufsng_dyn_remerge(struct aufsng_fs *pfs,
 		poe = AUFSNG_E(parent);
 
 	take_dentry_name_snapshot(&ns, alias);
-	old_cred = override_creds(pfs->creator_cred);
-	err = aufsng_merge_dirs(&m, poe, 0, &ns.name, layer);
-	revert_creds(old_cred);
+	scoped_with_creds(pfs->creator_cred)
+		err = aufsng_merge_dirs(&m, poe, &ns.name, layer);
 	release_dentry_name_snapshot(&ns);
 	dput(parent);
 
 	oe = m.oe;
-	if (oe)
-		oe->numlower = m.n;
 	if (err) {
 		aufsng_free_entry(oe);
 		return ERR_PTR(err);
@@ -1242,10 +1228,8 @@ static struct aufsng_entry *aufsng_dyn_prep_rebuild(struct aufsng_fs *pfs,
 	for (i = 0, j = 0; i < n; i++) {
 		if (ostack[i].layer == layer)
 			continue;
-		nstack[j] = ostack[i];
-		dget(nstack[j].dentry);
-		mntget(nstack[j].mnt);
-		j++;
+		aufsng_path_set(&nstack[j++], ostack[i].layer,
+				dget(ostack[i].dentry), ostack[i].mnt);
 	}
 	new_oe->stop = old_oe->stop;
 	return new_oe;
@@ -1293,18 +1277,18 @@ static void aufsng_dyn_commit_rebuild(struct inode *inode,
 		aufsng_dyn_park_fill(oi, parked, old_oe, NULL, old_oe);
 	}
 	mutex_unlock(&oi->lock);
+
+	if (S_ISDIR(inode->i_mode))
+		aufsng_dyn_drop_neg_children(inode);
 }
 
 static void aufsng_dyn_put_list(struct aufsng_dyn_parked *p)
 {
 	for (; p; p = p->next) {
-		unsigned int n = p->oe ? p->oe->numlower : 0;
 		unsigned int i;
 
-		for (i = 0; i < n; i++) {
-			dput(p->oe->lowerstack[i].dentry);
-			mntput(p->oe->lowerstack[i].mnt);
-		}
+		if (p->oe)
+			aufsng_stack_put(p->oe->lowerstack, p->oe->numlower);
 		dput(p->upper);
 		/* only after every dentry into those branches is gone */
 		for (i = 0; i < p->nr_mnts; i++)
@@ -1403,7 +1387,7 @@ static int aufsng_dyn_depth_cmp(const void *a, const void *b)
 {
 	const struct aufsng_dyn_depth *x = a, *y = b;
 
-	return (x->depth > y->depth) - (x->depth < y->depth);
+	return cmp_int(x->depth, y->depth);
 }
 
 static int aufsng_dyn_sort_scan(struct aufsng_dyn_scan *scan)
@@ -1510,9 +1494,7 @@ int aufsng_dyn_del_branch(struct super_block *sb, const struct path *path)
 		 */
 		blocker_ino = 0;
 		for (i = 0; i < scan.nr; i++) {
-			if (S_ISDIR(scan.pinned[i]->i_mode) &&
-			    !aufsng_dyn_dir_gone(scan.pinned[i]) &&
-			    !aufsng_dyn_has_survivor(scan.pinned[i], layer)) {
+			if (aufsng_dyn_needs_copy_up(scan.pinned[i], layer)) {
 				blocker_ino = scan.pinned[i]->i_ino;
 				break;
 			}
@@ -1533,9 +1515,7 @@ int aufsng_dyn_del_branch(struct super_block *sb, const struct path *path)
 		err = aufsng_dyn_copy_up_dirs(&scan, layer);
 		if (err)
 			goto out_scan;
-		for (i = 0; i < scan.nr; i++)
-			iput(scan.pinned[i]);
-		scan.nr = 0;
+		aufsng_dyn_scan_drop(&scan);
 	}
 
 	err = aufsng_dyn_sort_scan(&scan);
@@ -1629,13 +1609,6 @@ int aufsng_dyn_del_branch(struct super_block *sb, const struct path *path)
 		if (new_oes[i]) {
 			aufsng_dyn_commit_rebuild(scan.pinned[i], new_oes[i],
 					      parked[i], &retired);
-			/*
-			 * A removed branch's whiteout stops hiding the name
-			 * below it, so drop cached negatives whose "absent"
-			 * verdict the removal overturned.
-			 */
-			if (S_ISDIR(scan.pinned[i]->i_mode))
-				aufsng_dyn_drop_neg_children(scan.pinned[i]);
 		} else if (parked[i]) {
 			/*
 			 * Deleted-but-open: nothing to re-point to.  Keep the
@@ -1686,10 +1659,8 @@ out_scan:
 		iput(scan.pinned[i]);
 	kfree(scan.pinned);
 	if (new_oes) {
-		for (i = 0; i < scan.nr; i++) {
-			if (new_oes[i])
-				aufsng_free_entry(new_oes[i]);
-		}
+		for (i = 0; i < scan.nr; i++)
+			aufsng_free_entry(new_oes[i]);
 		kfree(new_oes);
 	}
 	if (parked) {
@@ -1723,14 +1694,8 @@ int aufsng_dyn_reconfigure(struct fs_context *fc)
 	for (i = 0; !err && i < ctx->nr_dyn_add; i++) {
 		struct aufsng_ctx_branch *b = &ctx->dyn_add[i];
 
-		/*
-		 * An added branch is always a lower, so read-only whatever the
-		 * mode says.
-		 */
-		if (b->perm == AUFSNG_BR_RW)
-			pr_warn("aufs (aufs-ng): branch '%s' declared rw but only the first branch is writable; using ro\n",
-				b->name);
-		err = aufsng_dyn_add_branch(sb, b->name, &b->path, b->perm);
+		err = aufsng_dyn_add_branch(sb, b->name, &b->path,
+					 aufsng_lower_perm(b->name, b->perm));
 		/*
 		 * Tolerate re-adding a present branch: legacy remounts
 		 * may replay the current mount options.

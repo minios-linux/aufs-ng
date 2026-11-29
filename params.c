@@ -33,13 +33,21 @@ enum aufsng_opt {
 	Opt_si,
 };
 
+static const struct constant_table aufsng_udba_values[] = {
+	{ "none",	AUFSNG_UDBA_NONE },
+	{ "reval",	AUFSNG_UDBA_REVAL },
+	{ "notify",	AUFSNG_UDBA_NOTIFY },
+	{ "fsnotify",	AUFSNG_UDBA_NOTIFY },
+	{}
+};
+
 const struct fs_parameter_spec aufsng_parameter_spec[] = {
 	fsparam_string("br",		Opt_br),
 	fsparam_string("add",		Opt_add),
 	fsparam_string("del",		Opt_del),
 	fsparam_string("xino",		Opt_xino),
 	fsparam_flag("noxino",		Opt_noxino),
-	fsparam_string("udba",		Opt_udba),
+	fsparam_enum("udba",		Opt_udba, aufsng_udba_values),
 	fsparam_flag("dirperm1",	Opt_dirperm1),
 	fsparam_flag("nowarn_perm",	Opt_nowarn_perm),
 	fsparam_string("si",		Opt_si),
@@ -275,21 +283,7 @@ static int aufsng_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	case Opt_noxino:
 		return 0;
 	case Opt_udba:
-		/*
-		 * AUFS's own value set; anything else is rejected, as AUFS
-		 * rejects it.  A typo mapping to "none" would disable
-		 * revalidation behind the user's back.
-		 */
-		if (!strcmp(param->string, "notify") ||
-		    !strcmp(param->string, "fsnotify"))
-			ctx->config.udba = AUFSNG_UDBA_NOTIFY;
-		else if (!strcmp(param->string, "reval"))
-			ctx->config.udba = AUFSNG_UDBA_REVAL;
-		else if (!strcmp(param->string, "none"))
-			ctx->config.udba = AUFSNG_UDBA_NONE;
-		else
-			return invalfc(fc, "unknown udba value '%s'",
-				       param->string);
+		ctx->config.udba = result.uint_32;
 		ctx->udba_set = true;
 		return 0;
 	case Opt_dirperm1:
