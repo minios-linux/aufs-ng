@@ -36,6 +36,7 @@
 #include <linux/slab.h>
 #include <linux/hashtable.h>
 #include <linux/sort.h>
+#include <linux/fsnotify.h>
 #include "aufsng.h"
 
 static inline struct inode *aufsng_root_inode(struct super_block *sb)
@@ -241,9 +242,9 @@ static void aufsng_dyn_rekey_inode(struct inode *inode, struct aufsng_entry *oe)
 
 	inode->i_ino = aufsng_map_ino(key->i_ino, key_idx);
 	/*
-	 * inotify pins an inode but not its dentry, and the add-side
-	 * splice needs a dentry: an old directory generation can survive
-	 * an add unspliced while a fresh lookup mints a second one.  When
+	 * An add can skip a directory, so an old directory generation
+	 * can survive it unspliced while a fresh lookup mints a second
+	 * one.  When
 	 * a later removal makes both converge on one real directory, only
 	 * one may be hashed.  Directories have no hardlink siblings, so
 	 * the extra generation stays unhashed: its users keep the rebuilt
@@ -409,23 +410,21 @@ static void aufsng_memo_free(struct aufsng_splice_memo *memo)
 }
 
 /*
- * Advance one path component: resolve the union child @d in the new
- * branch under the resolved branch parent @pbase, by the same
- * per-level rules a fresh lookup applies.  The branch child (ref held)
- * or NULL when the path is not provided - also on transient errors,
- * where skipping just leaves the pre-add view until eviction.
+ * Advance one path component: resolve @name in the new branch under
+ * the resolved branch parent @pbase, by the same per-level rules a
+ * fresh lookup applies.  The branch child (ref held) or NULL when the
+ * path is not provided - also on transient errors, where skipping
+ * just leaves the pre-add view until eviction.
  */
-static struct dentry *aufsng_dyn_resolve_step(struct aufsng_fs *pfs,
+static struct dentry *aufsng_dyn_resolve_name(struct aufsng_fs *pfs,
 					   struct vfsmount *mnt,
-					   struct inode *punion,
+					   struct dentry *pupper,
 					   struct dentry *pbase,
-					   struct dentry *d,
+					   const struct qstr *name,
 					   struct aufsng_splice_memo *memo,
 					   bool *hidden)
 {
-	struct dentry *pupper = aufsng_upperdentry(punion);
-	struct dentry *child = NULL;
-	struct name_snapshot ns;
+	struct dentry *child;
 	int wh = 0;
 
 	/*
@@ -437,41 +436,28 @@ static struct dentry *aufsng_dyn_resolve_step(struct aufsng_fs *pfs,
 	 */
 	if (pupper && aufsng_memo_diropq(pfs, memo, pupper))
 		return NULL;
-
-	/*
-	 * The name is read via a snapshot.  Cross-directory renames - the
-	 * ones that would tear the ancestor chain this walk replays - are
-	 * excluded by s_vfs_rename_mutex, which spans ->rename() and the
-	 * union-level d_move() (dyn_lock would not: rename drops it
-	 * first).  Same-directory renames take no such mutex and can
-	 * still swap a d_name mid-walk; the snapshot makes that safe,
-	 * and at worst the pre-add view survives until eviction.
-	 */
-	take_dentry_name_snapshot(&ns, d);
 	if (pupper &&
-	    aufsng_check_whiteout(aufsng_upper_mnt(pfs), pupper, &ns.name))
-		goto out;
+	    aufsng_check_whiteout(aufsng_upper_mnt(pfs), pupper, name))
+		return NULL;
 	/*
 	 * The new branch's whiteout hides the name in every branch below,
 	 * so with no upper the object is gone from the union.  A probe
 	 * error skips instead, keeping the pre-add view.
 	 */
-	child = aufsng_lookup_once(mnt, pbase, &ns.name, &wh);
+	child = aufsng_lookup_once(mnt, pbase, name, &wh);
 	if (wh)
 		*hidden = true;
-	if (IS_ERR(child)) {
-		child = NULL;
-	} else if (child && !d_is_dir(child)) {
+	if (IS_ERR(child))
+		return NULL;
+	if (child && !d_is_dir(child)) {
 		/*
 		 * A same-named non-directory ends the merge at itself: a
 		 * lower-only directory is shadowed, as if deleted.
 		 */
 		*hidden = true;
 		dput(child);
-		child = NULL;
+		return NULL;
 	}
-out:
-	release_dentry_name_snapshot(&ns);
 	return child;
 }
 
@@ -490,54 +476,97 @@ static struct dentry *aufsng_dyn_resolve_lower(struct aufsng_fs *pfs,
 					    bool *blocked, bool *cut)
 {
 	struct dentry *stack[AUFSNG_RESOLVE_MAXDEPTH];
-	struct dentry *cur, *par, *base;
+	struct vfsmount *umnt = aufsng_upper_mnt(pfs);
+	struct dentry *cur, *par, *top, *base, *pupper = NULL;
+	bool by_union, track_upper = false;
 	unsigned int n = 0, i;
 
 	cur = d_find_alias(inode);
-	if (!cur)
+	by_union = cur;
+	if (cur) {
+		top = sb->s_root;
+	} else if (atomic_read(&inode->i_count) > 1) {
+		struct path real;
+
+		aufsng_path_real(inode, &real);
+		if (!real.dentry || !aufsng_dentry_alive(real.dentry))
+			return NULL;
+		cur = dget(real.dentry);
+		top = real.mnt->mnt_root;
+		track_upper = real.mnt != umnt;
+	} else {
 		return NULL;
-	while (cur != sb->s_root && !IS_ROOT(cur)) {
-		if (n >= AUFSNG_RESOLVE_MAXDEPTH) {
-			dput(cur);
-			for (i = 0; i < n; i++)
-				dput(stack[i]);
-			return NULL;	/* too deep: skip (rare) */
-		}
+	}
+	while (cur != top && !IS_ROOT(cur) && n < AUFSNG_RESOLVE_MAXDEPTH) {
 		stack[n++] = dget(cur);
 		par = dget_parent(cur);
 		dput(cur);
 		cur = par;
 	}
+	base = cur == top && n ? dget(mnt->mnt_root) : NULL;
 	dput(cur);
 
-	base = dget(mnt->mnt_root);
-	for (i = n; i-- > 0; ) {
-		struct dentry *pu = (i == n - 1) ? sb->s_root : stack[i + 1];
-		struct aufsng_memo_ent *hit = aufsng_memo_find(memo, stack[i]);
-		struct dentry *child;
+	if (track_upper)
+		pupper = dget(umnt->mnt_root);
+	for (i = n; base && i-- > 0; ) {
+		struct dentry *pu = (i == n - 1) ? top : stack[i + 1];
+		struct dentry *pup = track_upper ? pupper :
+				     by_union ? aufsng_upperdentry(d_inode(pu)) : pu;
+		struct aufsng_memo_ent *hit = NULL;
+		struct dentry *child, *next = NULL;
+		struct name_snapshot ns;
 		bool hid = false;
+		int wh = 0;
 
+		if (!track_upper)
+			hit = aufsng_memo_find(memo, stack[i]);
 		if (hit) {
 			child = hit->branchd ? dget(hit->branchd) : NULL;
 			hid = hit->hidden;
 		} else {
-			child = aufsng_dyn_resolve_step(pfs, mnt, d_inode(pu),
-						     base, stack[i], memo,
-						     &hid);
-			aufsng_memo_store(memo, stack[i], child, hid);
+			/*
+			 * The name is read via a snapshot.  Cross-directory
+			 * renames - the ones that would tear the ancestor
+			 * chain this walk replays - are excluded by
+			 * s_vfs_rename_mutex, which spans ->rename() and the
+			 * union-level d_move() (dyn_lock would not: rename
+			 * drops it first).  Same-directory renames take no
+			 * such mutex and can still swap a d_name mid-walk;
+			 * the snapshot makes that safe, and at worst the
+			 * pre-add view survives until eviction.
+			 */
+			take_dentry_name_snapshot(&ns, stack[i]);
+			child = aufsng_dyn_resolve_name(pfs, mnt, pup, base,
+							&ns.name, memo, &hid);
+			if (track_upper && child && pupper && i) {
+				next = aufsng_lookup_once(umnt, pupper, &ns.name,
+							  &wh);
+				if (!IS_ERR_OR_NULL(next) && !d_is_dir(next)) {
+					dput(next);
+					next = ERR_PTR(-ENOTDIR);
+				}
+				if (IS_ERR(next)) {
+					next = NULL;
+					dput(child);
+					child = NULL;
+				}
+			}
+			release_dentry_name_snapshot(&ns);
+			if (!track_upper)
+				aufsng_memo_store(memo, stack[i], child, hid);
 		}
 		dput(base);
 		base = child;
+		dput(pupper);
+		pupper = next;
 		if (hid) {
 			if (aufsng_upperdentry(inode))
 				*cut = true;
 			else
 				*blocked = true;
-			break;
 		}
-		if (!base)
-			break;
 	}
+	dput(pupper);
 	for (i = 0; i < n; i++)
 		dput(stack[i]);
 	return base;
@@ -672,6 +701,10 @@ static void aufsng_dyn_splice_cached(struct aufsng_fs *pfs, struct super_block *
 			if (alias) {
 				d_drop(alias);
 				dput(alias);
+			} else {
+				inode_set_flags(dirs[i], S_DEAD, S_DEAD);
+				remove_inode_hash(dirs[i]);
+				fsnotify_inoderemove(dirs[i]);
 			}
 			atomic64_inc(&AUFSNG_I(dirs[i])->version);
 			continue;

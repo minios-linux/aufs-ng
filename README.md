@@ -97,6 +97,9 @@ the union but still held open, a folder in use as a working directory
 included. A folder in use that only the removed layer provides is first
 copied to the writable layer.
 
+A folder watched with inotify keeps getting events when layers are added or
+removed. If an added layer hides it, the watch reports it deleted.
+
 ## On-disk format
 
 Same as `aufs`, so tools that read or write a layer directly keep working. A deleted name that a lower layer still provides is

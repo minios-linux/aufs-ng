@@ -15,7 +15,7 @@ guest_main() {
 	$M tmpfs tmpfs /mnt
 	$M sysfs sysfs /sys
 
-	N=0; TOTAL=196; PASS=0; FAIL=0
+	N=0; TOTAL=205; PASS=0; FAIL=0
 	ok()  { N=$((N+1)); PASS=$((PASS+1))
 		printf '%d/%d - %s... \033[1;32mPASSED\033[0m\n' "$N" "$TOTAL" "$1"; }
 	bad() { N=$((N+1)); FAIL=$((FAIL+1))
@@ -27,6 +27,11 @@ guest_main() {
 		for i in $(seq 1 250); do
 			[ -e "$1" ] && return 0
 			kill -0 "$2" 2>/dev/null || return 1
+			sleep .02
+		done; return 1; }
+	wait_until() { local i
+		for i in $(seq 1 250); do
+			"$@" 2>/dev/null && return 0
 			sleep .02
 		done; return 1; }
 	checkfail() { local desc="$1"; shift
@@ -856,54 +861,93 @@ for e in os.scandir(sys.argv[1]):
 		|| bad "truncate succeeds once the binary exited"
 	$M -u /mnt/su
 
-	echo "=== 34. inotify-pinned directory generations survive branch removal ==="
-	# inotify holds only the union inode, not its dentry.  Drop the
-	# dentry before an add so the old generation cannot be spliced to
-	# the new branch; a fresh lookup after the add then creates a second
-	# generation.  Removal makes both converge on L1/watchdir.
-	mkdir -p $L1/watchdir $L3/watchdir
+	echo "=== 34. an inotify watch on a merged directory survives branch add and removal ==="
+	mkdir -p $L1/watchdir $L3/watchdir $L1/rodir $L3/rodir
 	echo base > $L1/watchdir/base
 	echo added > $L3/watchdir/added
 	ready1=/tmp/aufsng-ready1.$$; ready2=/tmp/aufsng-ready2.$$
-	python3 -c 'import ctypes,os,sys,time
+	evlog=/tmp/aufsng-ev.$$; evlog2=/tmp/aufsng-ev2.$$
+	inotify_log() { exec python3 -c 'import ctypes,os,struct,sys
 libc=ctypes.CDLL(None, use_errno=True)
 fd=libc.inotify_init1(os.O_CLOEXEC)
 if fd < 0: raise OSError(ctypes.get_errno(), "inotify_init1")
 wd=libc.inotify_add_watch(fd, os.fsencode(sys.argv[1]), 0xfff)
 if wd < 0: raise OSError(ctypes.get_errno(), "inotify_add_watch")
 open(sys.argv[2], "w").close()
-time.sleep(60)' "$U/watchdir" "$ready1" & watch1=$!
+f=open(sys.argv[3], "ab", 0)
+while True:
+    b=os.read(fd, 4096); o=0
+    while o < len(b):
+        mask,ck,ln=struct.unpack_from("III", b, o+4)
+        name=b"<delete-self>" if mask & 0x400 else b[o+16:o+16+ln].rstrip(b"\0")
+        f.write(name+b"\n"); o+=16+ln' "$@"; }
+	inotify_log "$U/watchdir" "$ready1" "$evlog" & watch1=$!
 	wait_file "$ready1" "$watch1" || bad "precondition: first inotify watch did not start"
+	inotify_log "$U/rodir" "$ready2" "$evlog2" & watch2=$!
+	wait_file "$ready2" "$watch2" || bad "precondition: second inotify watch did not start"
 	ino_before=$(stat -c %i $U/watchdir)
+	ino_ro=$(stat -c %i $U/rodir)
 	drop_caches
-	$M aufs aufs $U "add=1:$L3=rr" 32 || bad "remount add (inotify dir generations)"
+	$M aufs aufs $U "add=1:$L3=rr" 32 || bad "remount add (inotify watched dir)"
 	ino_added=$(stat -c %i $U/watchdir)
 	[ "$ino_before" != "$ino_added" ] \
-		&& ok "cache drop plus add creates the pinned directory generation split" \
-		|| bad "cache drop plus add creates the pinned directory generation split"
-	python3 -c 'import ctypes,os,sys,time
-libc=ctypes.CDLL(None, use_errno=True)
-fd=libc.inotify_init1(os.O_CLOEXEC)
-if fd < 0: raise OSError(ctypes.get_errno(), "inotify_init1")
-wd=libc.inotify_add_watch(fd, os.fsencode(sys.argv[1]), 0xfff)
-if wd < 0: raise OSError(ctypes.get_errno(), "inotify_add_watch")
-open(sys.argv[2], "w").close()
-time.sleep(60)' "$U/watchdir" "$ready2" & watch2=$!
-	wait_file "$ready2" "$watch2" || bad "precondition: second inotify watch did not start"
+		&& ok "add re-numbers the watched directory to the added branch" \
+		|| bad "add re-numbers the watched directory to the added branch"
+	: > $U/watchdir/after-add
+	wait_until grep -qx after-add "$evlog" \
+		&& ok "a watch on a merged directory still gets events after an add" \
+		|| bad "a watch on a merged directory still gets events after an add"
 	$M aufs aufs $U "del=$L3" 32 \
-		&& ok "removal succeeds with two inotify-pinned directory generations" \
-		|| bad "removal succeeds with two inotify-pinned directory generations"
+		&& ok "removal succeeds with an inotify-watched directory" \
+		|| bad "removal succeeds with an inotify-watched directory"
 	check "surviving lower directory remains visible after removal" grep -q base $U/watchdir/base
 	checkfail "removed branch content disappears from the merged directory" test -e $U/watchdir/added
 	[ "$(stat -c %i $U/watchdir)" = "$ino_before" ] \
 		&& ok "inode number returns to the surviving lower's" \
 		|| bad "inode number returns to the surviving lower's"
+	: > $U/watchdir/after-del
+	wait_until grep -qx after-del "$evlog" \
+		&& ok "a watch on a merged directory still gets events after a removal" \
+		|| bad "a watch on a merged directory still gets events after a removal"
+	[ "$(stat -c %i $U/rodir)" = "$ino_ro" ] \
+		&& ok "a watched lower-only directory gets its number back after a removal" \
+		|| bad "a watched lower-only directory gets its number back after a removal"
+	: > $U/rodir/after-del
+	wait_until grep -qx after-del "$evlog2" \
+		&& ok "a watch on a lower-only directory still gets events after a removal" \
+		|| bad "a watch on a lower-only directory still gets events after a removal"
 	kill -0 "$watch1" 2>/dev/null && kill -0 "$watch2" 2>/dev/null \
 		&& ok "both inotify users remain alive across branch removal" \
 		|| bad "both inotify users remain alive across branch removal"
 	kill "$watch1" "$watch2" 2>/dev/null; wait "$watch1" "$watch2" 2>/dev/null
-	rm -f "$ready1" "$ready2"
-	rm -rf $L1/watchdir $L3/watchdir
+	rm -f "$ready1" "$ready2" "$evlog" "$evlog2"
+	rm -rf $L1/watchdir $L3/watchdir $W/watchdir $L1/rodir $L3/rodir $W/rodir
+
+	H1=/mnt/h1; H2=/mnt/h2; mkdir -p $H1 $H2
+	$M tmpfs tmpfs $H1; $M tmpfs tmpfs $H2
+	mkdir -p $L1/hidedir $H2/hidedir
+	echo base > $L1/hidedir/base
+	echo new > $H2/hidedir/new
+	: > $H1/.wh.hidedir
+	inotify_log "$U/hidedir" "$ready1" "$evlog" & watch1=$!
+	wait_file "$ready1" "$watch1" || bad "precondition: hidden-dir inotify watch did not start"
+	drop_caches
+	$M aufs aufs $U "add=1:$H1=rr" 32 || bad "remount add (whiteout over watched dir)"
+	wait_until grep -qx '<delete-self>' "$evlog" \
+		&& ok "a watched directory hidden by an add reports itself deleted" \
+		|| bad "a watched directory hidden by an add reports itself deleted"
+	checkfail "the hidden directory is gone from the union" test -e $U/hidedir
+	$M aufs aufs $U "add=1:$H2=rr" 32 || bad "remount add (re-provide hidden dir)"
+	check "a later add provides the directory again" test -f $U/hidedir/new
+	checkfail "the whiteout still hides the old lower's files" test -e $U/hidedir/base
+	$M aufs aufs $U "del=$H2" 32 || bad "remount del (re-provided hidden dir)"
+	$M aufs aufs $U "del=$H1" 32 || bad "remount del (whiteout over watched dir)"
+	check "the old lower's files come back once the whiteout is removed" \
+		grep -q base $U/hidedir/base
+	kill "$watch1" 2>/dev/null; wait "$watch1" 2>/dev/null
+	rm -f "$ready1" "$evlog"
+	rm -rf $L1/hidedir
+	$M -u $H1; $M -u $H2
 
 	echo "=== 35. a deleted-but-pinned directory stays deleted across branch removal ==="
 	mkdir -p $L1/gonedir $L3/gonedir
