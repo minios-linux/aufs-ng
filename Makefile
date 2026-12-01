@@ -4,8 +4,11 @@ ifneq ($(KERNELRELEASE),)
 # what a live-boot sequence typically requires - see Kconfig) or a
 # loadable module (=m, useful for a quick standalone test build
 # against an already-built kernel tree without a full rebuild).
+ifneq ($(KBUILD_EXTMOD),)
+CONFIG_AUFSNG_FS ?= m
+endif
 obj-$(CONFIG_AUFSNG_FS) += aufs-ng.o
-aufs-ng-y := super.o params.o namei.o dcache.o file.o readdir.o inode.o copy_up.o dir.o dynlayer.o
+aufs-ng-y := super.o params.o namei.o dcache.o file.o readdir.o inode.o copy_up.o dir.o dynlayer.o sysfs.o
 
 else
 

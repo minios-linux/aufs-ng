@@ -9,6 +9,7 @@
  */
 
 #include <linux/fs.h>
+#include <linux/xattr.h>
 #include <linux/namei.h>
 #include <linux/mount.h>
 #include <linux/cred.h>
@@ -155,10 +156,10 @@ int aufsng_find_origin_ex(struct aufsng_entry *poe, const struct qstr *name,
 }
 
 /*
- * The per-level merge rule, in ONE place: walk @poe's lowers from
- * @from for @name, append every visible DIRECTORY to @m's stack, and
- * stop where the merged view ends - a whiteout, a same-named
- * non-directory, or an opaque directory.  @skip is ignored entirely.
+ * The per-level merge rule, in ONE place: walk @poe's lowers for
+ * @name, append every visible DIRECTORY to @m's stack, and stop where
+ * the merged view ends - a whiteout, a same-named non-directory, or an
+ * opaque directory.  @skip is ignored entirely.
  *
  * Both stack builders come through here - lookup and the
  * branch-removal tail merge - so a pinned directory and a fresh lookup
@@ -166,22 +167,20 @@ int aufsng_find_origin_ex(struct aufsng_entry *poe, const struct qstr *name,
  * it wants the FIRST provider, not a merged stack.)
  *
  * @m->oe is allocated on the first hit, so an all-negative lookup
- * allocates nothing.  A caller appending to its own stack passes it in
- * @m->oe with @m->n set, having reserved room for the rest of @poe.
- * @m->allow_top_nondir lets a non-directory be the whole stack when
- * nothing precedes it; a rebuilt directory stack never wants that.
+ * allocates nothing.  @m->allow_top_nondir lets a non-directory be
+ * the whole stack when nothing precedes it; a rebuilt directory stack
+ * never wants that.
  *
- * 0 or negative errno; either way the caller publishes @m->n into
- * @m->oe->numlower, so freeing the entry drops exactly what was taken
- * here.  Caller holds pfs->dyn_lock, under creator credentials.
+ * 0 or negative errno; either way @m->oe->numlower counts what was
+ * taken here, so freeing the entry drops exactly that.  Caller holds
+ * pfs->dyn_lock, under creator credentials.
  */
 int aufsng_merge_dirs(struct aufsng_merge *m, struct aufsng_entry *poe,
-		   unsigned int from, const struct qstr *name,
-		   const struct aufsng_layer *skip)
+		   const struct qstr *name, const struct aufsng_layer *skip)
 {
 	unsigned int i;
 
-	for (i = from; poe && i < poe->numlower; i++) {
+	for (i = 0; poe && i < poe->numlower; i++) {
 		struct aufsng_path *lower = &poe->lowerstack[i];
 		struct dentry *this;
 		int wh = 0, opq;
@@ -191,8 +190,10 @@ int aufsng_merge_dirs(struct aufsng_merge *m, struct aufsng_entry *poe,
 		this = aufsng_lookup_once(lower->mnt, lower->dentry, name, &wh);
 		if (IS_ERR(this))
 			return PTR_ERR(this);
-		if (wh)
-			break;
+		if (wh) {
+			m->stop = lower->layer;
+			return 0;
+		}
 		if (!this)
 			continue;
 		if (!m->oe) {
@@ -203,21 +204,18 @@ int aufsng_merge_dirs(struct aufsng_merge *m, struct aufsng_entry *poe,
 			}
 			m->oe->numlower = 0;
 		}
-		if (!d_is_dir(this)) {
-			if (m->allow_top_nondir && !m->n) {
-				m->oe->lowerstack[m->n].layer = lower->layer;
-				m->oe->lowerstack[m->n].dentry = this;
-				m->oe->lowerstack[m->n].mnt = lower->mnt;
-				m->n++;
-			} else {
-				dput(this);
-			}
-			break;
+		if (!d_is_dir(this) &&
+		    (!m->allow_top_nondir || m->oe->numlower)) {
+			dput(this);
+			m->stop = lower->layer;
+			return 0;
 		}
-		m->oe->lowerstack[m->n].layer = lower->layer;
-		m->oe->lowerstack[m->n].dentry = this;
-		m->oe->lowerstack[m->n].mnt = lower->mnt;
-		m->n++;
+		aufsng_path_set(&m->oe->lowerstack[m->oe->numlower++],
+				lower->layer, this, lower->mnt);
+		if (!d_is_dir(this)) {
+			m->stop = lower->layer;
+			return 0;
+		}
 
 		/* On the last branch the opaque verdict changes nothing */
 		if (i + 1 >= poe->numlower)
@@ -225,35 +223,204 @@ int aufsng_merge_dirs(struct aufsng_merge *m, struct aufsng_entry *poe,
 		opq = aufsng_check_diropq(lower->mnt, this);
 		if (opq < 0)
 			return opq;
-		if (opq)
-			break;
+		if (opq) {
+			m->stop = lower->layer;
+			return 0;
+		}
 	}
+	m->stop = poe ? poe->stop : NULL;
 	return 0;
 }
 
-/*
- * May the object @upper provides as @name be keyed on a lower?  In ONE
- * place so lookup, readdir, revalidation and branch removal cannot
- * drift apart - a disagreement shows up as readdir's d_ino
- * contradicting stat's st_ino.
- *
- * No upper is a pure lower object and always may.  A directory may
- * unless it is opaque, which is why copy-up never marks one.  Anything
- * else may only if copy-up recorded it as the copy of the lower called
- * @name - see AUFSNG_XATTR_ORIGIN.
- *
- * @upper must be NULL or positive.  Runs under creator credentials,
- * not from an RCU walk.  A failed probe answers "no": the object keeps
- * its own identity.
- */
 bool aufsng_upper_claims_origin(struct aufsng_fs *pfs, struct dentry *upper,
-			     const struct qstr *name)
+			     struct dentry *parent, const struct qstr *name)
 {
 	if (!upper)
 		return true;
 	if (d_is_dir(upper))
 		return aufsng_check_diropq(aufsng_upper_mnt(pfs), upper) == 0;
-	return aufsng_has_origin(pfs, upper, name);
+	return aufsng_origin_kind(pfs, upper, parent, name, NULL, 0, NULL) ==
+	       AUFSNG_ORIGIN_HERE;
+}
+
+char *aufsng_origin_path(struct dentry *parent, const struct qstr *name,
+		      char *buf)
+{
+	int room = PATH_MAX - name->len - 1;
+	char *p, *end;
+
+	if (room < 2)
+		return ERR_PTR(-ENAMETOOLONG);
+	p = dentry_path_raw(parent, buf, room);
+	if (IS_ERR(p))
+		return p;
+	end = buf + room - 1;
+	if (end - p > 1)
+		*end++ = '/';
+	memcpy(end, name->name, name->len);
+	end[name->len] = '\0';
+	return p;
+}
+
+static bool aufsng_origin_path_ok(const char *path, size_t len)
+{
+	const char *s = path;
+
+	if (len < 2 || path[0] != '/' || strlen(path) != len)
+		return false;
+	while (s) {
+		const char *slash = strchr(++s, '/');
+		size_t n = slash ? slash - s : strlen(s);
+
+		if (!n || n > NAME_MAX || name_is_dot_dotdot(s, n))
+			return false;
+		s = slash;
+	}
+	return true;
+}
+
+static int aufsng_read_origin(struct aufsng_fs *pfs, struct dentry *upper,
+			   struct dentry *parent, const struct qstr *name,
+			   char *buf)
+{
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	const char *last;
+	size_t dirlen;
+	char *scratch;
+	ssize_t len;
+
+	len = vfs_getxattr(idmap, upper, AUFSNG_XATTR_ORIGIN, buf,
+			   PATH_MAX - 1);
+	if (len <= 0)
+		return AUFSNG_ORIGIN_NONE;
+	if (buf[0] != '/')
+		return len == name->len && !memcmp(buf, name->name, len) ?
+		       AUFSNG_ORIGIN_HERE : AUFSNG_ORIGIN_NONE;
+	buf[len] = '\0';
+	if (!aufsng_origin_path_ok(buf, len))
+		return AUFSNG_ORIGIN_NONE;
+
+	last = strrchr(buf, '/') + 1;
+	if (strlen(last) != name->len || memcmp(last, name->name, name->len))
+		return AUFSNG_ORIGIN_AWAY;
+	dirlen = last - 1 - buf;
+	if (!dirlen)
+		return IS_ROOT(parent) ? AUFSNG_ORIGIN_HERE : AUFSNG_ORIGIN_AWAY;
+	if (len + 1 + dirlen + 1 > PATH_MAX)
+		return AUFSNG_ORIGIN_AWAY;
+	scratch = buf + len + 1;
+	return dentry_path_raw(parent, scratch, dirlen + 1) == scratch &&
+	       !memcmp(scratch, buf, dirlen) ?
+	       AUFSNG_ORIGIN_HERE : AUFSNG_ORIGIN_AWAY;
+}
+
+static int aufsng_find_origin_cached(struct super_block *sb,
+				  const char *path,
+				  const struct aufsng_layer *skip_layer,
+				  umode_t mode, struct aufsng_path *out)
+{
+	struct dentry *base = dget(sb->s_root);
+	const char *s = path + 1, *slash;
+	struct qstr q;
+	int found;
+
+	while ((slash = strchr(s, '/'))) {
+		struct dentry *next;
+
+		q = QSTR_LEN(s, slash - s);
+		q.hash = full_name_hash(base, q.name, q.len);
+		next = d_lookup(base, &q);
+		dput(base);
+		if (!next)
+			return 0;
+		if (!d_is_dir(next)) {
+			dput(next);
+			return 0;
+		}
+		base = next;
+		s = slash + 1;
+	}
+	q = QSTR_LEN(s, strlen(s));
+	found = aufsng_find_origin_ex(AUFSNG_E(base), &q, skip_layer, mode, out);
+	dput(base);
+	return found;
+}
+
+static int aufsng_find_origin_at(struct super_block *sb, const char *path,
+			      const struct aufsng_layer *skip_layer,
+			      umode_t mode, struct aufsng_path *out)
+{
+	struct aufsng_entry *poe = AUFSNG_E(sb->s_root);
+	struct aufsng_entry *walk = NULL;
+	const char *s = path + 1;
+	int err;
+
+	err = aufsng_find_origin_cached(sb, path, skip_layer, mode, out);
+	if (err)
+		return err;
+	for (;;) {
+		const char *slash = strchr(s, '/');
+		struct aufsng_merge m = {};
+		struct qstr q;
+
+		if (!slash) {
+			q = QSTR_LEN(s, strlen(s));
+			err = aufsng_find_origin_ex(poe, &q, skip_layer, mode,
+						 out);
+			break;
+		}
+		q = QSTR_LEN(s, slash - s);
+		err = aufsng_merge_dirs(&m, poe, &q, skip_layer);
+		aufsng_free_entry(walk);
+		walk = poe = m.oe;
+		if (err || !poe || !poe->numlower)
+			break;
+		s = slash + 1;
+	}
+	aufsng_free_entry(walk);
+	return err;
+}
+
+int aufsng_origin_kind(struct aufsng_fs *pfs, struct dentry *upper,
+		    struct dentry *parent, const struct qstr *name,
+		    const struct aufsng_layer *skip_layer, umode_t mode,
+		    struct aufsng_path *out)
+{
+	char *buf = __getname();
+	int kind;
+
+	if (!buf)
+		return -ENOMEM;
+	kind = aufsng_read_origin(pfs, upper, parent, name, buf);
+	if (kind == AUFSNG_ORIGIN_AWAY && out) {
+		int found = aufsng_find_origin_at(parent->d_sb, buf,
+					       skip_layer, mode, out);
+
+		kind = found > 0 ? AUFSNG_ORIGIN_AWAY : AUFSNG_ORIGIN_NONE;
+	}
+	__putname(buf);
+	return kind;
+}
+
+int aufsng_upper_origin(struct aufsng_fs *pfs, struct dentry *upper,
+		     struct dentry *parent, struct aufsng_entry *poe,
+		     const struct qstr *name,
+		     const struct aufsng_layer *skip_layer, umode_t mode,
+		     struct aufsng_path *out)
+{
+	int kind;
+
+	if (!upper || d_is_dir(upper)) {
+		if (!aufsng_upper_claims_origin(pfs, upper, parent, name))
+			return 0;
+		return aufsng_find_origin_ex(poe, name, skip_layer, mode, out);
+	}
+
+	kind = aufsng_origin_kind(pfs, upper, parent, name, skip_layer, mode,
+			       out);
+	if (kind == AUFSNG_ORIGIN_HERE)
+		return aufsng_find_origin_ex(poe, name, skip_layer, mode, out);
+	return kind < 0 ? kind : kind == AUFSNG_ORIGIN_AWAY;
 }
 
 /*
@@ -354,6 +521,7 @@ static void aufsng_fill_inode(struct inode *inode, struct inode *realinode)
 	case S_IFREG:
 		inode->i_op = &aufsng_file_inode_operations;
 		inode->i_fop = &aufsng_file_operations;
+		inode->i_mapping->a_ops = &aufsng_file_aops;
 		break;
 	default:
 		inode->i_op = &aufsng_special_inode_operations;
@@ -432,6 +600,8 @@ struct inode *aufsng_get_inode(struct super_block *sb,
 		return inode;
 	}
 
+	AUFSNG_I(inode)->protflags = aufsng_read_protattr(AUFSNG_FS(sb),
+							  upperdentry);
 	aufsng_fill_inode(inode, realinode);
 	inode->i_ino = aufsng_map_ino(key->i_ino, key_idx);
 	AUFSNG_I(inode)->oe = oe;
@@ -454,6 +624,7 @@ struct dentry *aufsng_lookup(struct inode *dir, struct dentry *dentry,
 	const struct cred *old_cred;
 	unsigned long stamp;
 	unsigned long gen;
+	const struct aufsng_layer *stop = NULL;
 	bool stopped = false;
 	int wh, err = 0;
 
@@ -516,15 +687,12 @@ struct dentry *aufsng_lookup(struct inode *dir, struct dentry *dentry,
 		struct aufsng_path origin = { NULL, NULL };
 		int found = 0;
 
-		if (aufsng_upper_claims_origin(pfs, upper, &dentry->d_name)) {
-			found = aufsng_find_origin_ex(poe, &dentry->d_name,
-						   NULL,
-						   d_inode(upper)->i_mode,
-						   &origin);
-			if (found < 0) {
-				err = found;
-				goto out;
-			}
+		found = aufsng_upper_origin(pfs, upper, dentry->d_parent, poe,
+					 &dentry->d_name, NULL,
+					 d_inode(upper)->i_mode, &origin);
+		if (found < 0) {
+			err = found;
+			goto out;
 		}
 		oe = aufsng_entry_from_origin(found, &origin);
 		if (IS_ERR(oe)) {
@@ -539,12 +707,13 @@ struct dentry *aufsng_lookup(struct inode *dir, struct dentry *dentry,
 		 */
 		struct aufsng_merge m = { .allow_top_nondir = !upper };
 
-		err = aufsng_merge_dirs(&m, poe, 0, &dentry->d_name, NULL);
+		err = aufsng_merge_dirs(&m, poe, &dentry->d_name, NULL);
 		oe = m.oe;
-		if (oe)
-			oe->numlower = m.n;
 		if (err)
 			goto out;
+		stop = m.stop;
+	} else if (!stopped && poe) {
+		stop = poe->stop;
 	}
 
 	if (upper || (oe && oe->numlower)) {
@@ -555,6 +724,7 @@ struct dentry *aufsng_lookup(struct inode *dir, struct dentry *dentry,
 				goto out;
 			err = 0;
 		}
+		oe->stop = stop;
 
 		inode = aufsng_get_inode(dentry->d_sb, upper, oe);
 		upper = NULL;
@@ -590,7 +760,6 @@ const char *aufsng_get_link(struct dentry *dentry, struct inode *inode,
 			 struct delayed_call *done)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
-	const struct cred *old_cred;
 	struct path realpath;
 	const char *link;
 
@@ -608,9 +777,8 @@ const char *aufsng_get_link(struct dentry *dentry, struct inode *inode,
 	 * them), and those must see the mounter, not the caller - the
 	 * union already vetted the caller against its own inode.
 	 */
-	old_cred = override_creds(pfs->creator_cred);
-	link = vfs_get_link(realpath.dentry, done);
-	revert_creds(old_cred);
+	scoped_with_creds(pfs->creator_cred)
+		link = vfs_get_link(realpath.dentry, done);
 
 	return link;
 }

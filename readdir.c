@@ -15,6 +15,7 @@
  */
 
 #include <linux/fs.h>
+#include <linux/xattr.h>
 #include <linux/file.h>
 #include <linux/slab.h>
 #include <linux/namei.h>
@@ -25,6 +26,7 @@
 #include <linux/iversion.h>
 #include <linux/rcupdate.h>
 #include <linux/fs_dirent.h>
+#include <linux/wait_bit.h>
 #include "aufsng.h"
 
 struct aufsng_cache_entry {
@@ -63,6 +65,8 @@ struct aufsng_dir_cache {
 	unsigned int nr_visible;
 	struct list_head entries;
 	struct rb_root root;
+	bool check_donations;
+	struct list_head donations;
 };
 
 struct aufsng_dir_file {
@@ -191,7 +195,7 @@ static int aufsng_cache_add(struct aufsng_dir_cache *cache, const char *name,
 	 *   keyed by the topmost same-type LOWER origin, so the first
 	 *   such lower donates its number.  A type mismatch or a
 	 *   whiteout settles the number for all deeper branches, and an
-	 *   unmarked upper file is settled before any lower is read.
+	 *   unmarked upper file never keeps a lower's number.
 	 *
 	 * One rbtree descent serves the find and the insert position:
 	 * every entry of every branch passes through here.
@@ -219,6 +223,9 @@ static int aufsng_cache_add(struct aufsng_dir_cache *cache, const char *name,
 			 * this lower is a candidate origin and settles it.
 			 */
 			p->ino_fixed = true;
+			if (cache->check_donations &&
+			    aufsng_ino_probe_add(&cache->donations, p, p->ino))
+				return -ENOMEM;
 			if (hidden)
 				;	/* whiteout: ends the origin search */
 			else if (d_type == p->d_type)
@@ -361,39 +368,81 @@ static int aufsng_dir_read_layer(struct aufsng_fs *pfs, const struct path *realp
 	return err;
 }
 
+static bool aufsng_cache_may_donate(struct aufsng_fs *pfs, struct dentry *dir,
+				    const struct path *upperpath,
+				    const struct aufsng_cache_entry *p,
+				    u64 *ino)
+{
+	struct qstr q = QSTR_LEN(p->name, p->len);
+	struct aufsng_path origin;
+	struct dentry *this;
+	bool ok;
+	int kind;
+
+	this = lookup_one_positive_unlocked(mnt_idmap(upperpath->mnt), &q,
+					    upperpath->dentry);
+	if (IS_ERR(this))
+		return false;
+	if (d_is_dir(this)) {
+		ok = aufsng_upper_claims_origin(pfs, this, dir, &q);
+		dput(this);
+		return ok;
+	}
+
+	kind = aufsng_origin_kind(pfs, this, dir, &q, NULL,
+			       d_inode(this)->i_mode, &origin);
+	if (kind == AUFSNG_ORIGIN_AWAY) {
+		*ino = aufsng_map_ino(d_inode(origin.dentry)->i_ino,
+				   aufsng_layer_idx(origin.layer));
+		dput(origin.dentry);
+	}
+	dput(this);
+	return kind == AUFSNG_ORIGIN_HERE;
+}
+
 /*
  * Which of the rw branch's entries may still take a lower's inode
  * number, now that it is drained and no i_rwsem is held.  The rule is
  * lookup's own: an entry it refuses keeps branch 0's number, or d_ino
  * would contradict st_ino.
- *
- * Directories go through it too - an opaque one ends its merged stack
- * and is keyed on the upper.  A failed lookup settles on the upper's
- * number.  Called only with lowers left to read.
  */
 static void aufsng_cache_fix_unmarked(struct aufsng_fs *pfs,
+				   struct dentry *dir,
 				   const struct path *upperpath,
 				   struct aufsng_dir_cache *cache)
 {
 	struct aufsng_cache_entry *p;
 
 	list_for_each_entry(p, &cache->entries, l_node) {
-		struct qstr q = QSTR_LEN(p->name, p->len);
-		struct dentry *this;
-
-		if (p->hidden)
-			continue;
-
-		this = lookup_one_positive_unlocked(mnt_idmap(upperpath->mnt),
-						    &q, upperpath->dentry);
-		if (IS_ERR(this)) {
+		if (!p->hidden &&
+		    !aufsng_cache_may_donate(pfs, dir, upperpath, p, &p->ino))
 			p->ino_fixed = true;
-			continue;
-		}
-		if (!aufsng_upper_claims_origin(pfs, this, &q))
-			p->ino_fixed = true;
-		dput(this);
 	}
+}
+
+static void aufsng_cache_check_donations(struct aufsng_fs *pfs,
+				      struct dentry *dir,
+				      const struct path *upperpath,
+				      struct aufsng_dir_cache *cache,
+				      bool resolve)
+{
+	struct aufsng_ino_probe *pr, *n;
+
+	list_for_each_entry_safe(pr, n, &cache->donations, node) {
+		u64 ino = pr->ino;
+
+		if (resolve &&
+		    !aufsng_cache_may_donate(pfs, dir, upperpath, pr->e, &ino))
+			pr->e->ino = ino;
+		list_del(&pr->node);
+		kfree(pr);
+	}
+}
+
+static bool aufsng_dir_impure(struct aufsng_fs *pfs, struct dentry *upper)
+{
+	return vfs_getxattr(mnt_idmap(aufsng_upper_mnt(pfs)), upper,
+			    AUFSNG_XATTR_IMPURE, NULL, 0) >= 0;
 }
 
 static void aufsng_cache_free(struct aufsng_dir_cache *cache)
@@ -447,14 +496,15 @@ void aufsng_dir_cache_release(struct aufsng_inode *oi)
  * empty".  Stopping mid-branch would be wrong - a later ".wh.<name>"
  * in the same branch may still hide that entry.
  */
-static struct aufsng_dir_cache *aufsng_cache_build(struct inode *inode,
+static struct aufsng_dir_cache *aufsng_cache_build(struct dentry *dentry,
 						bool stop_when_visible)
 {
+	struct inode *inode = d_inode(dentry);
 	struct aufsng_fs *pfs = AUFSNG_FS(inode->i_sb);
 	struct aufsng_entry *oe;
 	struct aufsng_dir_cache *cache;
 	const struct cred *old_cred;
-	struct path realpath;
+	struct path realpath, upperpath;
 	struct dentry *upper;
 	unsigned int i;
 	u64 version;
@@ -465,6 +515,7 @@ static struct aufsng_dir_cache *aufsng_cache_build(struct inode *inode,
 		return ERR_PTR(-ENOMEM);
 	refcount_set(&cache->refcount, 1);
 	INIT_LIST_HEAD(&cache->entries);
+	INIT_LIST_HEAD(&cache->donations);
 	cache->root = RB_ROOT;
 
 	/* dyn_lock excludes branch changes for the whole merge */
@@ -498,17 +549,16 @@ static struct aufsng_dir_cache *aufsng_cache_build(struct inode *inode,
 	}
 
 	if (upper) {
-		realpath.mnt = aufsng_upper_mnt(pfs);
-		realpath.dentry = upper;
-		err = aufsng_dir_read_layer(pfs, &realpath, cache, 0);
-		/*
-		 * Only worth settling when a lower will actually be read;
-		 * otherwise the verdict costs a lookup per entry and is
-		 * never consulted.
-		 */
-		if (!err && oe && oe->numlower &&
-		    !(stop_when_visible && cache->nr_visible))
-			aufsng_cache_fix_unmarked(pfs, &realpath, cache);
+		upperpath.mnt = aufsng_upper_mnt(pfs);
+		upperpath.dentry = upper;
+		err = aufsng_dir_read_layer(pfs, &upperpath, cache, 0);
+		if (!err && !stop_when_visible) {
+			if (aufsng_dir_impure(pfs, upper))
+				aufsng_cache_fix_unmarked(pfs, dentry,
+							  &upperpath, cache);
+			else
+				cache->check_donations = oe && oe->numlower;
+		}
 	}
 
 	for (i = 0; !err && oe && i < oe->numlower &&
@@ -518,6 +568,9 @@ static struct aufsng_dir_cache *aufsng_cache_build(struct inode *inode,
 		err = aufsng_dir_read_layer(pfs, &realpath, cache,
 					 aufsng_layer_idx(oe->lowerstack[i].layer));
 	}
+	if (cache->check_donations)
+		aufsng_cache_check_donations(pfs, dentry, &upperpath, cache,
+					     !err);
 
 out:
 	revert_creds(old_cred);
@@ -600,21 +653,31 @@ static struct aufsng_dir_cache *aufsng_cache_get(struct file *file)
 		return od->cache;
 
 	mutex_lock(&oi->lock);
-	cache = oi->cache;
 	/* Reuse while usable: the "nothing changed" open stays O(1) */
-	if (aufsng_cache_usable(pfs, inode, cache)) {
-		refcount_inc(&cache->refcount);
-	} else {
+	while (!aufsng_cache_usable(pfs, inode, oi->cache)) {
+		if (oi->cache_building) {
+			mutex_unlock(&oi->lock);
+			wait_var_event(&oi->cache_building,
+				       !smp_load_acquire(&oi->cache_building));
+			mutex_lock(&oi->lock);
+			continue;
+		}
+		oi->cache_building = true;
 		mutex_unlock(&oi->lock);
-		cache = aufsng_cache_build(inode, false);
-		if (IS_ERR(cache))
-			return cache;
+		cache = aufsng_cache_build(file->f_path.dentry, false);
 		mutex_lock(&oi->lock);
+		store_release_wake_up(&oi->cache_building, false);
+		if (IS_ERR(cache)) {
+			mutex_unlock(&oi->lock);
+			return cache;
+		}
 		/* attach as the inode's cache, superseding any old one */
 		aufsng_dir_cache_release(oi);
 		oi->cache = cache;
-		refcount_inc(&cache->refcount);	/* the inode's reference */
+		break;
 	}
+	cache = oi->cache;
+	refcount_inc(&cache->refcount);
 	mutex_unlock(&oi->lock);
 
 	od->cache = cache;
@@ -710,7 +773,7 @@ int aufsng_check_empty_dir(struct dentry *dentry)
 	mutex_unlock(&oi->lock);
 
 	if (!cache) {
-		cache = aufsng_cache_build(inode, true);
+		cache = aufsng_cache_build(dentry, true);
 		if (IS_ERR(cache))
 			return PTR_ERR(cache);
 	}

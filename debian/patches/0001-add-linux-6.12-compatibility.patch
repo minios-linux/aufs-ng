@@ -1,5 +1,5 @@
 diff --git a/compat.h b/compat.h
-index e7f0e8d..8a79b11 100644
+index e7f0e8d..b6829bd 100644
 --- a/compat.h
 +++ b/compat.h
 @@ -7,15 +7,10 @@
@@ -21,12 +21,23 @@ index e7f0e8d..8a79b11 100644
  #endif
  
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-@@ -24,4 +19,527 @@
+@@ -24,4 +19,538 @@
  #define AUFSNG_IDMAP struct mnt_idmap
  #endif
  
 +#ifndef QSTR_LEN
 +#define QSTR_LEN(n, l) ((struct qstr)QSTR_INIT(n, l))
++#endif
++
++#ifndef scoped_with_creds
++DEFINE_CLASS(aufsng_creds, const struct cred *, revert_creds(_T),
++	     override_creds(cred), const struct cred *cred)
++#define scoped_with_creds(cred) \
++	for (CLASS(aufsng_creds, saved)(cred), *once = &saved; once; once = NULL)
++#endif
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
++#define file_kattr fileattr
 +#endif
 +
 +/* Linux 6.12 passes this internal flag down to ->getattr(). */
@@ -550,19 +561,19 @@ index e7f0e8d..8a79b11 100644
 +
  #endif /* AUFSNG_COMPAT_H */
 diff --git a/copy_up.c b/copy_up.c
-index 6c91851..7449a8f 100644
+index 2ce232e..a531772 100644
 --- a/copy_up.c
 +++ b/copy_up.c
-@@ -266,7 +266,7 @@ static struct dentry *aufsng_copy_up_prep_regular(struct aufsng_fs *pfs,
+@@ -451,7 +451,7 @@ static struct dentry *aufsng_copy_up_prep_regular(struct aufsng_fs *pfs,
+ 		if (PTR_ERR(work) != -EEXIST || tries >= 16)
  			goto out_drop;
- 		}
  	}
 -	err = vfs_create(idmap, work, S_IFREG | 0600, NULL);
 +	err = aufsng_vfs_create(idmap, work, S_IFREG | 0600);
  	if (err) {
  		end_dirop(work);
  		work = ERR_PTR(err);
-@@ -331,10 +331,9 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
+@@ -517,10 +517,9 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
  	 * vfs_rename() moves the file onto @work and leaves rd.new_dentry
  	 * negative; end_renaming() drops the helper's refs.
  	 */
@@ -576,7 +587,7 @@ index 6c91851..7449a8f 100644
  	if (err)
  		return err;
  	/*
-@@ -345,11 +344,11 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
+@@ -531,11 +530,11 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
  	 * success.  Abort; the opener retries against the new state.
  	 */
  	if (d_is_positive(rd.new_dentry)) {
@@ -587,42 +598,14 @@ index 6c91851..7449a8f 100644
  	err = vfs_rename(&rd);
 -	end_renaming(&rd);
 +	aufsng_end_renaming(&rd, pupper, pupper);
+ 	if (!err)
+ 		aufsng_copy_fileattr(pfs, lowerpath, work);
  	return err;
- }
- 
-@@ -383,8 +382,8 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
- 
- 	switch (stat->mode & S_IFMT) {
- 	case S_IFDIR:
--		upper = vfs_mkdir(idmap, d_inode(pupper), slot,
--				  stat->mode, NULL);
-+		upper = aufsng_vfs_mkdir(idmap, d_inode(pupper), slot,
-+					 stat->mode);
- 		if (IS_ERR(upper)) {
- 			/* vfs_mkdir consumed the dentry and the lock */
- 			do_delayed_call(&done);
-@@ -393,13 +392,13 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
- 		slot = upper;
- 		break;
- 	case S_IFLNK:
--		err = vfs_symlink(idmap, d_inode(pupper), slot, link, NULL);
-+		err = aufsng_vfs_symlink(idmap, d_inode(pupper), slot, link);
- 		if (err)
- 			goto out_end;
- 		break;
- 	default:
--		err = vfs_mknod(idmap, d_inode(pupper), slot, stat->mode,
--				stat->rdev, NULL);
-+		err = aufsng_vfs_mknod(idmap, d_inode(pupper), slot, stat->mode,
-+				       stat->rdev);
- 		if (err)
- 			goto out_end;
- 		break;
 diff --git a/dcache.c b/dcache.c
-index 4926d7a..69fee2d 100644
+index 5300e08..2de3ef8 100644
 --- a/dcache.c
 +++ b/dcache.c
-@@ -310,6 +310,8 @@ static int aufsng_d_revalidate(struct inode *dir, const struct qstr *name,
+@@ -328,6 +328,8 @@ static int aufsng_d_revalidate(struct inode *dir, const struct qstr *name,
  	return aufsng_positive_valid(dir, name, dentry, inode, flags);
  }
  
@@ -633,10 +616,10 @@ index 4926d7a..69fee2d 100644
 +	.d_revalidate		= AUFSNG_D_REVALIDATE_FN(aufsng_d_revalidate),
  };
 diff --git a/dir.c b/dir.c
-index 9d5ba93..108089a 100644
+index ead172e..07185fe 100644
 --- a/dir.c
 +++ b/dir.c
-@@ -60,7 +60,7 @@ static int aufsng_create_marker(struct aufsng_fs *pfs, struct dentry *upperdir,
+@@ -61,7 +61,7 @@ static int aufsng_create_marker(struct aufsng_fs *pfs, struct dentry *upperdir,
  		end_dirop(slot);
  		return 0;	/* already marked */
  	}
@@ -645,7 +628,32 @@ index 9d5ba93..108089a 100644
  	end_dirop(slot);
  	return err;
  }
-@@ -153,7 +153,7 @@ static int aufsng_do_remove_object(struct aufsng_fs *pfs,
+@@ -154,20 +154,20 @@ struct dentry *aufsng_make_object(AUFSNG_IDMAP *idmap,
+ 
+ 	switch (mode & S_IFMT) {
+ 	case S_IFREG:
+-		err = vfs_create(idmap, slot, mode, NULL);
++		err = aufsng_vfs_create(idmap, slot, mode);
+ 		break;
+ 	case S_IFDIR:
+-		made = vfs_mkdir(idmap, dir, slot, mode, NULL);
++		made = aufsng_vfs_mkdir(idmap, dir, slot, mode);
+ 		if (IS_ERR(made))
+ 			return made;
+ 		slot = made;
+ 		err = 0;
+ 		break;
+ 	case S_IFLNK:
+-		err = vfs_symlink(idmap, dir, slot, link, NULL);
++		err = aufsng_vfs_symlink(idmap, dir, slot, link);
+ 		break;
+ 	default:
+-		err = vfs_mknod(idmap, dir, slot, mode, rdev, NULL);
++		err = aufsng_vfs_mknod(idmap, dir, slot, mode, rdev);
+ 		break;
+ 	}
+ 	made = err ? ERR_PTR(err) : dget(slot);
+@@ -196,7 +196,7 @@ static int aufsng_do_remove_object(struct aufsng_fs *pfs,
  	if (is_dir) {
  		err = aufsng_clear_whiteouts(pfs, slot);
  		if (!err)
@@ -654,7 +662,7 @@ index 9d5ba93..108089a 100644
  	} else {
  		err = vfs_unlink(idmap, d_inode(upperdir), slot, NULL);
  	}
-@@ -195,13 +195,11 @@ static int aufsng_branch_rename(struct aufsng_fs *pfs,
+@@ -238,13 +238,11 @@ static int aufsng_branch_rename(struct aufsng_fs *pfs,
  	struct qstr dstq = QSTR_LEN(dst->name, dst->len);
  	int err;
  
@@ -671,36 +679,7 @@ index 9d5ba93..108089a 100644
  	}
  	return err;
  }
-@@ -356,10 +354,10 @@ static int aufsng_create_object(struct dentry *dentry,
- 
- 	switch (a->mode & S_IFMT) {
- 	case S_IFREG:
--		err = vfs_create(idmap, slot, a->mode, NULL);
-+		err = aufsng_vfs_create(idmap, slot, a->mode);
- 		break;
- 	case S_IFDIR:
--		made = vfs_mkdir(idmap, d_inode(pupper), slot, a->mode, NULL);
-+		made = aufsng_vfs_mkdir(idmap, d_inode(pupper), slot, a->mode);
- 		if (IS_ERR(made)) {
- 			/* vfs_mkdir consumed the dentry and the lock */
- 			err = PTR_ERR(made);
-@@ -369,12 +367,11 @@ static int aufsng_create_object(struct dentry *dentry,
- 		err = 0;
- 		break;
- 	case S_IFLNK:
--		err = vfs_symlink(idmap, d_inode(pupper), slot, a->link,
--				  NULL);
-+		err = aufsng_vfs_symlink(idmap, d_inode(pupper), slot, a->link);
- 		break;
- 	default:
--		err = vfs_mknod(idmap, d_inode(pupper), slot, a->mode,
--				a->rdev, NULL);
-+		err = aufsng_vfs_mknod(idmap, d_inode(pupper), slot, a->mode,
-+				       a->rdev);
- 		break;
- 	}
- 	if (err) {
-@@ -895,9 +892,6 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
+@@ -988,9 +986,6 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
  		}
  	}
  
@@ -710,13 +689,22 @@ index 9d5ba93..108089a 100644
  	rd.flags = flags;
  	{
  		struct qstr oldq = QSTR_LEN(old->d_name.name,
-@@ -905,12 +899,13 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
+@@ -998,18 +993,21 @@ int aufsng_rename(AUFSNG_IDMAP *idmap, struct inode *olddir,
  		struct qstr newq = QSTR_LEN(new->d_name.name,
  					    new->d_name.len);
  
 -		err = start_renaming(&rd, 0, &oldq, &newq);
 +		err = aufsng_start_renaming(&rd, upper_idmap, oldupperdir,
 +					    newupperdir, 0, &oldq, &newq);
+ 		if (err == -ENOENT && !d_is_dir(old)) {
+ 			err = aufsng_link_name(pfs, oldupper, oldupperdir,
+ 					       &old->d_name);
+ 			if (!err)
+-				err = start_renaming(&rd, 0, &oldq, &newq);
++				err = aufsng_start_renaming(&rd, upper_idmap,
++							    oldupperdir, newupperdir,
++							    0, &oldq, &newq);
+ 		}
  	}
  	if (!err) {
  		had_victim = d_is_positive(rd.new_dentry);
@@ -726,12 +714,25 @@ index 9d5ba93..108089a 100644
  	}
  	if (err)
  		goto out_unpark;
+diff --git a/dynlayer.c b/dynlayer.c
+index a4eb3fe..3b125af 100644
+--- a/dynlayer.c
++++ b/dynlayer.c
+@@ -1420,7 +1420,7 @@ static int aufsng_dyn_depth_cmp(const void *a, const void *b)
+ {
+ 	const struct aufsng_dyn_depth *x = a, *y = b;
+ 
+-	return cmp_int(x->depth, y->depth);
++	return (x->depth > y->depth) - (x->depth < y->depth);
+ }
+ 
+ static int aufsng_dyn_sort_scan(struct aufsng_dyn_scan *scan)
 diff --git a/file.c b/file.c
-index 8e2af7e..df5254d 100644
+index 35dbf8b..7223727 100644
 --- a/file.c
 +++ b/file.c
-@@ -23,16 +23,19 @@ static void aufsng_file_accessed(struct file *file)
- 		inode_set_atime_to_ts(inode, inode_get_atime(real));
+@@ -26,16 +26,19 @@ static void aufsng_file_accessed(struct file *file)
+ 	rcu_read_unlock();
  }
  
 -static void aufsng_file_end_write(struct kiocb *iocb, ssize_t ret)
@@ -754,23 +755,25 @@ index 8e2af7e..df5254d 100644
  }
  
  static int aufsng_open(struct inode *inode, struct file *file)
-@@ -50,8 +53,8 @@ static int aufsng_open(struct inode *inode, struct file *file)
+@@ -55,8 +58,8 @@ static int aufsng_open(struct inode *inode, struct file *file)
  	}
  
- 	aufsng_path_real(inode, &realpath);
+ 	aufsng_path_real_get(inode, &realpath);
 -	realfile = backing_file_open(file, file->f_flags, &realpath,
 -				     pfs->creator_cred);
 +	realfile = aufsng_backing_file_open(file, file->f_flags, &realpath,
 +					    pfs->creator_cred);
+ 	path_put(&realpath);
  	if (IS_ERR(realfile))
  		return PTR_ERR(realfile);
- 
-@@ -96,10 +99,10 @@ static loff_t aufsng_llseek(struct file *file, loff_t offset, int whence)
- static ssize_t aufsng_read_iter(struct kiocb *iocb, struct iov_iter *iter)
+@@ -130,12 +133,12 @@ static ssize_t aufsng_read_iter(struct kiocb *iocb, struct iov_iter *iter)
  {
  	struct file *file = iocb->ki_filp;
+ 	int err = aufsng_sync_flags(file);
 +	struct backing_file_ctx ctx = aufsng_backing_ctx(file);
  
+ 	if (err)
+ 		return err;
  	return backing_file_read_iter(file->private_data, iter, iocb,
 -				      iocb->ki_flags,
 -				      aufsng_backing_ctx(file_inode(file)->i_sb));
@@ -778,7 +781,7 @@ index 8e2af7e..df5254d 100644
  }
  
  static ssize_t aufsng_write_iter(struct kiocb *iocb, struct iov_iter *iter)
-@@ -117,9 +120,12 @@ static ssize_t aufsng_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+@@ -156,9 +159,12 @@ static ssize_t aufsng_write_iter(struct kiocb *iocb, struct iov_iter *iter)
  	 * its i_rwsem (as ovl_write_iter).
  	 */
  	inode_lock(inode);
@@ -794,8 +797,8 @@ index 8e2af7e..df5254d 100644
  	inode_unlock(inode);
  
  	return ret;
-@@ -134,9 +140,12 @@ static ssize_t aufsng_splice_read(struct file *in, loff_t *ppos,
- 
+@@ -176,9 +182,12 @@ static ssize_t aufsng_splice_read(struct file *in, loff_t *ppos,
+ 		return ret;
  	init_sync_kiocb(&iocb, in);
  	iocb.ki_pos = *ppos;
 -	ret = backing_file_splice_read(in->private_data, &iocb, pipe, len,
@@ -810,7 +813,7 @@ index 8e2af7e..df5254d 100644
  	*ppos = iocb.ki_pos;
  
  	return ret;
-@@ -153,9 +162,12 @@ static ssize_t aufsng_splice_write(struct pipe_inode_info *pipe, struct file *ou
+@@ -198,9 +207,12 @@ static ssize_t aufsng_splice_write(struct pipe_inode_info *pipe, struct file *ou
  	inode_lock(inode);
  	init_sync_kiocb(&iocb, out);
  	iocb.ki_pos = *ppos;
@@ -826,7 +829,7 @@ index 8e2af7e..df5254d 100644
  	*ppos = iocb.ki_pos;
  	inode_unlock(inode);
  
-@@ -164,8 +176,9 @@ static ssize_t aufsng_splice_write(struct pipe_inode_info *pipe, struct file *ou
+@@ -209,8 +221,9 @@ static ssize_t aufsng_splice_write(struct pipe_inode_info *pipe, struct file *ou
  
  static int aufsng_mmap(struct file *file, struct vm_area_struct *vma)
  {
@@ -839,21 +842,21 @@ index 8e2af7e..df5254d 100644
  
  static int aufsng_fsync(struct file *file, loff_t start, loff_t end,
 diff --git a/inode.c b/inode.c
-index e5baaee..1ad0461 100644
+index cee23c2..009192f 100644
 --- a/inode.c
 +++ b/inode.c
-@@ -25,7 +25,7 @@ static int aufsng_getattr(AUFSNG_IDMAP *idmap, const struct path *path,
+@@ -27,7 +27,7 @@ static int aufsng_getattr(AUFSNG_IDMAP *idmap, const struct path *path,
  
  	aufsng_path_real_get(inode, &realpath);
- 	old_cred = override_creds(pfs->creator_cred);
--	err = vfs_getattr(&realpath, stat, request_mask, flags);
-+	err = aufsng_vfs_getattr(&realpath, stat, request_mask, flags);
- 	revert_creds(old_cred);
- 	aufsng_path_real_put(inode, &realpath);
+ 	scoped_with_creds(pfs->creator_cred)
+-		err = vfs_getattr(&realpath, stat, request_mask, flags);
++		err = aufsng_vfs_getattr(&realpath, stat, request_mask, flags);
+ 	path_put(&realpath);
  	if (err)
-@@ -239,10 +239,12 @@ const struct xattr_handler * const aufsng_xattr_handlers[] = {
- 	NULL,
- };
+ 		return err;
+@@ -379,10 +379,12 @@ static int aufsng_set_acl(AUFSNG_IDMAP *idmap, struct dentry *dentry,
+ #define aufsng_set_acl		NULL
+ #endif
  
 +AUFSNG_MKDIR_COMPAT(aufsng_mkdir)
 +
@@ -866,18 +869,18 @@ index e5baaee..1ad0461 100644
  	.symlink	= aufsng_symlink,
  	.link		= aufsng_link,
 diff --git a/readdir.c b/readdir.c
-index 2fd3613..7165785 100644
+index 9f74678..de34837 100644
 --- a/readdir.c
 +++ b/readdir.c
-@@ -24,7 +24,6 @@
+@@ -25,7 +25,6 @@
  #include <linux/refcount.h>
  #include <linux/iversion.h>
  #include <linux/rcupdate.h>
 -#include <linux/fs_dirent.h>
+ #include <linux/wait_bit.h>
  #include "aufsng.h"
  
- struct aufsng_cache_entry {
-@@ -347,7 +346,7 @@ static int aufsng_dir_read_layer(struct aufsng_fs *pfs, const struct path *realp
+@@ -354,7 +353,7 @@ static int aufsng_dir_read_layer(struct aufsng_fs *pfs, const struct path *realp
  {
  	struct aufsng_readdir_data rdd = {
  		.dd.ctx.actor = aufsng_fill_merge,
@@ -886,7 +889,7 @@ index 2fd3613..7165785 100644
  		.cache = cache,
  		.idx = idx,
  	};
-@@ -771,7 +770,7 @@ int aufsng_clear_whiteouts(struct aufsng_fs *pfs, struct dentry *upperdir)
+@@ -834,7 +833,7 @@ int aufsng_clear_whiteouts(struct aufsng_fs *pfs, struct dentry *upperdir)
  	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
  	struct aufsng_wh_sweep sw = {
  		.dd.ctx.actor = aufsng_wh_sweep_actor,
@@ -895,7 +898,7 @@ index 2fd3613..7165785 100644
  	};
  	struct aufsng_wh_sweep_name *p, *n;
  	struct path realpath = {
-@@ -814,9 +813,7 @@ int aufsng_clear_whiteouts(struct aufsng_fs *pfs, struct dentry *upperdir)
+@@ -877,9 +876,7 @@ int aufsng_clear_whiteouts(struct aufsng_fs *pfs, struct dentry *upperdir)
  				 * dir; sweep them too.
  				 */
  				if (d_is_dir(whd))

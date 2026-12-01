@@ -40,12 +40,14 @@ struct aufsng_entry *aufsng_alloc_entry(unsigned int numlower)
 	return oe;
 }
 
-static void aufsng_stack_put(struct aufsng_path *stack, unsigned int n)
+void aufsng_stack_put(struct aufsng_path *stack, unsigned int n)
 {
 	unsigned int i;
 
-	for (i = 0; stack && i < n; i++)
+	for (i = 0; stack && i < n; i++) {
 		dput(stack[i].dentry);
+		mntput(stack[i].mnt);
+	}
 }
 
 void aufsng_free_entry(struct aufsng_entry *oe)
@@ -73,6 +75,7 @@ struct aufsng_entry *aufsng_entry_from_origin(int found,
 	}
 	if (found) {
 		oe->lowerstack[0] = *origin;
+		mntget(origin->mnt);
 		origin->dentry = NULL;
 	}
 	return oe;
@@ -81,8 +84,7 @@ struct aufsng_entry *aufsng_entry_from_origin(int found,
 /*
  * Put @dentry (in @layer, via @mnt) on top of @cur's first @base_n
  * entries, one reference per copied dentry.  @mnt is passed in because
- * the add path builds the stack before publishing the slot.  No mntget:
- * a live stack's mounts are pinned by the branch itself.
+ * the add path builds the stack before publishing the slot.
  */
 struct aufsng_entry *aufsng_entry_prepend(struct aufsng_entry *cur,
 				     unsigned int base_n,
@@ -95,12 +97,12 @@ struct aufsng_entry *aufsng_entry_prepend(struct aufsng_entry *cur,
 
 	if (!neu)
 		return NULL;
-	neu->lowerstack[0].layer = layer;
-	neu->lowerstack[0].dentry = dget(dentry);
-	neu->lowerstack[0].mnt = mnt;
+	aufsng_path_set(&neu->lowerstack[0], layer, dget(dentry), mnt);
 	for (i = 0; i < base_n; i++) {
-		neu->lowerstack[i + 1] = cur->lowerstack[i];
-		dget(neu->lowerstack[i + 1].dentry);
+		struct aufsng_path *p = &cur->lowerstack[i];
+
+		aufsng_path_set(&neu->lowerstack[i + 1], p->layer,
+				dget(p->dentry), p->mnt);
 	}
 	return neu;
 }
@@ -118,6 +120,8 @@ static struct inode *aufsng_alloc_inode(struct super_block *sb)
 	oi->upperdentry = NULL;
 	oi->cache = NULL;
 	oi->dyn_parked = NULL;
+	oi->protflags = 0;
+	oi->cache_building = false;
 	atomic64_set(&oi->version, 0);
 	mutex_init(&oi->lock);
 
@@ -172,6 +176,20 @@ static int aufsng_statfs(struct dentry *dentry, struct kstatfs *buf)
 	return err;
 }
 
+static int aufsng_sync_fs(struct super_block *sb, int wait)
+{
+	struct super_block *upper_sb;
+	int ret;
+
+	if (!wait)
+		return 0;
+	upper_sb = aufsng_upper_mnt(AUFSNG_FS(sb))->mnt_sb;
+	down_read_nested(&upper_sb->s_umount, SINGLE_DEPTH_NESTING);
+	ret = sync_filesystem(upper_sb);
+	up_read(&upper_sb->s_umount);
+	return ret;
+}
+
 static int aufsng_show_options(struct seq_file *m, struct dentry *dentry)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(dentry->d_sb);
@@ -198,6 +216,37 @@ static int aufsng_show_options(struct seq_file *m, struct dentry *dentry)
 	return 0;
 }
 
+void aufsng_layer_set_paths(struct aufsng_layer *layer, char *name,
+			    const struct path *path, char *abs_path,
+			    enum aufsng_br_perm perm)
+{
+	layer->path = name;
+	layer->user_path = *path;
+	path_get(&layer->user_path);
+	layer->abs_path = abs_path;
+	layer->perm = perm;
+}
+
+enum aufsng_br_perm aufsng_lower_perm(const char *name,
+				      enum aufsng_br_perm perm)
+{
+	if (perm != AUFSNG_BR_RW)
+		return perm;
+	pr_warn("aufs (aufs-ng): branch '%s' declared rw but only the first branch is writable; using ro\n",
+		name);
+	return AUFSNG_BR_RO;
+}
+
+void aufsng_layer_put_paths(struct aufsng_layer *layer)
+{
+	kfree(layer->path);
+	layer->path = NULL;
+	kfree(layer->abs_path);
+	layer->abs_path = NULL;
+	path_put(&layer->user_path);
+	layer->user_path = (struct path){};
+}
+
 /*
  * Make slot @idx exist and return its branch, growing the slot table if
  * needed.  Table and branches live until umount, so a slot freed by a
@@ -219,14 +268,10 @@ struct aufsng_layer *aufsng_layer_reserve(struct aufsng_fs *pfs,
 	if (idx >= pfs->numlayer_cap) {
 		cap = min_t(unsigned int, max(2 * pfs->numlayer_cap, idx + 1),
 			    AUFSNG_MAXBRANCH);
-		/* kvcalloc: a table at the ceiling is past kmalloc's comfort */
-		layers = kvcalloc(cap, sizeof(*layers), GFP_KERNEL);
+		layers = kvrealloc(pfs->layers, cap * sizeof(*layers),
+				   GFP_KERNEL | __GFP_ZERO);
 		if (!layers)
 			return ERR_PTR(-ENOMEM);
-		if (pfs->layers)
-			memcpy(layers, pfs->layers,
-			       pfs->numlayer_cap * sizeof(*layers));
-		kvfree(pfs->layers);
 		pfs->layers = layers;
 		pfs->numlayer_cap = cap;
 	}
@@ -263,7 +308,7 @@ static void aufsng_free_fs(struct aufsng_fs *pfs)
 			else
 				kern_unmount(layer->mnt);
 		}
-		kfree(layer->path);
+		aufsng_layer_put_paths(layer);
 		kfree(layer);
 	}
 	if (nr)
@@ -291,6 +336,7 @@ const struct super_operations aufsng_super_operations = {
 	.destroy_inode	= aufsng_destroy_inode,
 	.free_inode	= aufsng_free_inode,
 	.put_super	= aufsng_put_super,
+	.sync_fs	= aufsng_sync_fs,
 	.statfs		= aufsng_statfs,
 	.show_options	= aufsng_show_options,
 };
@@ -363,8 +409,9 @@ int aufsng_check_overlap(struct aufsng_fs *pfs, struct dentry *dentry,
 	for (i = 0; i < pfs->numlayer; i++) {
 		struct vfsmount *mnt = pfs->layers[i]->mnt;
 
-		if (mnt && (is_subdir(dentry, mnt->mnt_root) ||
-			    is_subdir(mnt->mnt_root, dentry))) {
+		if (mnt && mnt->mnt_sb == dentry->d_sb &&
+		    (is_subdir(dentry, mnt->mnt_root) ||
+		     is_subdir(mnt->mnt_root, dentry))) {
 			pr_err("aufs: %s overlaps an existing branch\n", name);
 			return -EINVAL;
 		}
@@ -520,12 +567,12 @@ int aufsng_fill_super(struct super_block *sb, struct fs_context *fc)
 			mnt->mnt_flags |= MNT_READONLY | MNT_NOATIME;
 
 		layer->mnt = mnt;
-		layer->path = ctx->br[i].name;
+		aufsng_layer_set_paths(layer, ctx->br[i].name, &ctx->br[i].path,
+				       aufsng_abs_path(&ctx->br[i].path),
+				       i ? aufsng_lower_perm(ctx->br[i].name,
+							     ctx->br[i].perm) :
+					   ctx->br[i].perm);
 		ctx->br[i].name = NULL;
-		/* The only notice: no branch mode is echoed to userspace. */
-		if (i > 0 && ctx->br[i].perm == AUFSNG_BR_RW)
-			pr_warn("aufs (aufs-ng): branch '%s' declared rw but only the first branch is writable; using ro\n",
-				layer->path);
 		pfs->numlayer++;
 	}
 	pfs->upper = pfs->layers[0];
@@ -534,6 +581,8 @@ int aufsng_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_op = &aufsng_super_operations;
 	set_default_d_op(sb, &aufsng_dentry_operations);
 	sb->s_xattr = aufsng_xattr_handlers;
+	if (IS_ENABLED(CONFIG_FS_POSIX_ACL))
+		sb->s_flags |= SB_POSIXACL;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = ctx->br[0].path.dentry->d_sb->s_time_gran;
 
@@ -544,9 +593,8 @@ int aufsng_fill_super(struct super_block *sb, struct fs_context *fc)
 	for (i = 1; i < pfs->numlayer; i++) {
 		struct aufsng_layer *layer = pfs->layers[i];
 
-		oe->lowerstack[i - 1].layer = layer;
-		oe->lowerstack[i - 1].dentry = dget(layer->mnt->mnt_root);
-		oe->lowerstack[i - 1].mnt = layer->mnt;
+		aufsng_path_set(&oe->lowerstack[i - 1], layer,
+				dget(layer->mnt->mnt_root), layer->mnt);
 	}
 
 	root_inode = new_inode(sb);
@@ -574,7 +622,7 @@ int aufsng_fill_super(struct super_block *sb, struct fs_context *fc)
 		goto out_free;
 
 	sb->s_root = root;
-	return 0;
+	return aufsng_sysfs_mount(sb);
 
 out_free:
 	aufsng_free_entry(oe);
@@ -583,12 +631,18 @@ out_free:
 	return err;
 }
 
+static void aufsng_kill_sb(struct super_block *sb)
+{
+	aufsng_sysfs_umount(sb);
+	kill_anon_super(sb);
+}
+
 static struct file_system_type aufsng_fs_type = {
 	.owner			= THIS_MODULE,
 	.name			= AUFSNG_NAME,
 	.init_fs_context	= aufsng_init_fs_context,
 	.parameters		= aufsng_parameter_spec,
-	.kill_sb		= kill_anon_super,
+	.kill_sb		= aufsng_kill_sb,
 };
 
 static void aufsng_inode_init_once(void *data)
@@ -610,16 +664,24 @@ static int __init aufsng_init(void)
 		return -ENOMEM;
 
 	err = register_filesystem(&aufsng_fs_type);
-	if (err) {
-		kmem_cache_destroy(aufsng_inode_cachep);
-		return err;
-	}
+	if (err)
+		goto out_cache;
+	err = aufsng_sysfs_init();
+	if (err)
+		goto out_fs;
 	return 0;
+
+out_fs:
+	unregister_filesystem(&aufsng_fs_type);
+out_cache:
+	kmem_cache_destroy(aufsng_inode_cachep);
+	return err;
 }
 
 static void __exit aufsng_exit(void)
 {
 	unregister_filesystem(&aufsng_fs_type);
+	aufsng_sysfs_exit();
 	/* wait out RCU-delayed inode frees before destroying the cache */
 	rcu_barrier();
 	kmem_cache_destroy(aufsng_inode_cachep);

@@ -1,0 +1,58 @@
+diff --git a/tests/README.md b/tests/README.md
+index 0167a89..26a2ee3 100644
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -3,7 +3,9 @@
+ Behavioral tests for the union filesystem, run inside a **User-Mode
+ Linux** guest so they exercise the real kernel code with no root
+ privileges, no VM images, and no risk to the running system. Every
+-mutation happens on tmpfs mounts the suite creates itself.
++mutation happens on mounts the suite creates itself. On kernels without tmpfs
++casefold support (including Linux 6.12), the casefold checks use a temporary
++ext4 loop image inside the guest, created with `mkfs.ext4` and `losetup`.
+ 
+ ## Running
+ 
+diff --git a/tests/run-tests.sh b/tests/run-tests.sh
+index 88cdc62..ed4b953 100755
+--- a/tests/run-tests.sh
++++ b/tests/run-tests.sh
+@@ -341,7 +341,15 @@ guest_main() {
+ 	checkfail "duplicate branch rejected at mount" \
+ 		$M aufs aufs $U2 "br:$W=rw:$L1=ro:$L1=ro"
+ 	CI=/mnt/ci; mkdir -p $CI
+-	$M tmpfs tmpfs $CI casefold
++	if ! $M tmpfs tmpfs $CI casefold; then
++		# Linux 6.12 has casefold on ext4, but not on tmpfs.
++		# /mnt and /dev are private tmpfs mounts inside UML.
++		truncate -s 32M /mnt/casefold.img &&
++			mkfs.ext4 -q -O casefold /mnt/casefold.img &&
++			mknod /dev/loop0 b 7 0 &&
++			losetup /dev/loop0 /mnt/casefold.img &&
++			$M ext4 /dev/loop0 $CI || { bad "prepare casefold ext4"; $M -o; }
++	fi
+ 	mkdir $CI/fold $CI/plain
+ 	chattr +F $CI/fold 2>/dev/null
+ 	echo folded > $CI/fold/Mixed
+@@ -352,6 +360,10 @@ guest_main() {
+ 		$M aufs aufs $U2 "br:$CI/plain=rw"
+ 	while $M -u $U2 2>/dev/null; do :; done
+ 	$M -u $CI
++	if [ -f /mnt/casefold.img ]; then
++		losetup -d /dev/loop0
++		rm /mnt/casefold.img
++	fi
+ 	checkfail "add=2: rejected on remount" \
+ 		$M aufs aufs $U "add=2:$L3=rr" 32
+ 	check "union unharmed by rejected options" grep -q l1-file $U/dir/file
+@@ -1384,8 +1396,9 @@ host_main() {
+ 	"$KDIR/scripts/config" --file "$KDIR/.config" \
+ 		--enable TMPFS_XATTR \
+ 		--enable TMPFS_POSIX_ACL \
++		--enable EXT4_FS --enable BLK_DEV_LOOP \
+ 		--enable UNICODE || exit
+-	for t in python3 getfattr setfattr setfacl getfacl truncate fallocate setpriv chattr; do
++	for t in python3 getfattr setfattr setfacl getfacl truncate fallocate setpriv chattr mkfs.ext4 losetup; do
+ 		command -v "$t" >/dev/null && continue
+ 		echo "run-tests: the guest runs on this host's root (hostfs) and" >&2
+ 		echo "run-tests: needs $t for some checks." >&2

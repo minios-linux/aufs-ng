@@ -171,8 +171,8 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 	pupper = aufsng_upperdentry(dir);
 	stamp = aufsng_reval_stamp(pfs, dir);
 	gen = atomic_long_read(&pfs->branch_gen);
-	stamp_hit = (unsigned long)READ_ONCE(dentry->d_fsdata) == stamp;
-	gen_hit = READ_ONCE(dentry->d_time) == gen;
+	stamp_hit = aufsng_reval_stamp_hit(dentry, stamp);
+	gen_hit = aufsng_reval_gen_hit(dentry, gen);
 	if (stamp_hit && gen_hit)
 		return 1;
 	if (flags & LOOKUP_RCU)
@@ -182,13 +182,28 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 	percpu_down_read(&pfs->dyn_lock);
 	oe = AUFSNG_I_E(inode);
 
-	if (!stamp_hit && reval && pupper) {
+	if (pupper && (upper || (!stamp_hit && reval))) {
 		this = aufsng_lookup_once(aufsng_upper_mnt(pfs), pupper, name,
 				       &wh);
 		if (IS_ERR(this))
 			goto out;	/* error: keep the dentry, re-probe later */
+		if (this && upper && d_inode(this) == d_inode(upper)) {
+			dput(this);
+			goto out_stamp;
+		}
+		if (stamp_hit) {
+			dput(this);
+			wh = 0;
+		}
+	}
+
+	if (!stamp_hit && reval && pupper) {
 		if (wh) {
 			ret = 0;	/* whited out: the name is deleted now */
+			goto out;
+		}
+		if (!this && upper && !(oe && oe->numlower)) {
+			ret = 0;
 			goto out;
 		}
 		if (this) {
@@ -221,8 +236,11 @@ static int aufsng_positive_valid(struct inode *dir, const struct qstr *name,
 				 * Open-coded for directories above so a
 				 * failed probe can keep the dentry.
 				 */
+				struct dentry *parent = dget_parent(dentry);
+
 				adopt = aufsng_upper_claims_origin(pfs, this,
-								name);
+								parent, name);
+				dput(parent);
 			}
 			if (adopt)
 				ret = aufsng_dyn_adopt_upper(inode,

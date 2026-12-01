@@ -14,14 +14,16 @@
 #include <linux/cred.h>
 #include <linux/slab.h>
 #include <linux/xattr.h>
+#include <linux/posix_acl.h>
+#include <linux/posix_acl_xattr.h>
 #include <linux/uio.h>
 #include <linux/atomic.h>
+#include <linux/fileattr.h>
+#include <linux/security.h>
 #include "aufsng.h"
 
-static atomic_t aufsng_tmpfile_seq = ATOMIC_INIT(0);
-
 /*
- * Discard the ".wh..wh.pxu" temp of a failed copy-up.  With no write
+ * Discard the hidden temp of a failed copy-up.  With no write
  * access left it cannot be removed at all and stays until a
  * clear_whiteouts sweep, so log it.  One policy for both failure paths.
  */
@@ -37,14 +39,76 @@ static void aufsng_discard_tmp(struct aufsng_fs *pfs, struct dentry *pupper,
 	}
 }
 
+static umode_t aufsng_acl_group_mask(const struct posix_acl *acl)
+{
+	unsigned int i;
+
+	for (i = 0; i < acl->a_count; i++)
+		if (acl->a_entries[i].e_tag == ACL_GROUP_OBJ)
+			return ~S_IRWXG | (acl->a_entries[i].e_perm << 3);
+	return ~S_IRWXG;
+}
+
+static int aufsng_copy_acl(struct aufsng_fs *pfs, const struct path *oldpath,
+			   struct dentry *new, int type, umode_t *mode)
+{
+	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
+	const char *name = posix_acl_xattr_name(type);
+	struct posix_acl *acl, *clone;
+	int err;
+
+	acl = aufsng_get_acl_path(oldpath, type, false);
+	if (IS_ERR(acl))
+		return PTR_ERR(acl);
+	if (!acl) {
+		acl = get_inode_acl(d_inode(new->d_parent), ACL_TYPE_DEFAULT);
+		if (!acl)
+			return 0;
+		if (!IS_ERR(acl))
+			posix_acl_release(acl);
+		err = vfs_remove_acl(idmap, new, name);
+		return err == -ENODATA || err == -EOPNOTSUPP ? 0 : err;
+	}
+
+	clone = posix_acl_clone(acl, GFP_KERNEL);
+	posix_acl_release(acl);
+	if (!clone)
+		return -ENOMEM;
+	err = vfs_set_acl(idmap, new, name, clone);
+	if (err == -EOPNOTSUPP || err == -EPERM) {
+		if (type == ACL_TYPE_ACCESS)
+			*mode &= aufsng_acl_group_mask(clone);
+		err = 0;
+	}
+	posix_acl_release(clone);
+	return err;
+}
+
+static int aufsng_copy_acls(struct aufsng_fs *pfs, const struct path *oldpath,
+			    struct dentry *new, umode_t *mode)
+{
+	int err;
+
+	if (!IS_ENABLED(CONFIG_FS_POSIX_ACL))
+		return 0;
+	err = aufsng_copy_acl(pfs, oldpath, new, ACL_TYPE_ACCESS, mode);
+	if (!err && d_is_dir(new))
+		err = aufsng_copy_acl(pfs, oldpath, new, ACL_TYPE_DEFAULT, mode);
+	return err;
+}
+
 static int aufsng_copy_xattr(struct aufsng_fs *pfs, const struct path *oldpath,
-			  struct dentry *new)
+			  struct dentry *new, umode_t *mode)
 {
 	AUFSNG_IDMAP *old_idmap = mnt_idmap(oldpath->mnt);
 	AUFSNG_IDMAP *new_idmap = mnt_idmap(aufsng_upper_mnt(pfs));
 	ssize_t list_size, size, value_size = 0;
 	char *buf, *name, *value = NULL;
-	int err = 0;
+	int err;
+
+	err = aufsng_copy_acls(pfs, oldpath, new, mode);
+	if (err)
+		return err;
 
 	list_size = vfs_listxattr(oldpath->dentry, NULL, 0);
 	if (list_size <= 0)
@@ -63,21 +127,35 @@ static int aufsng_copy_xattr(struct aufsng_fs *pfs, const struct path *oldpath,
 	for (name = buf; list_size;
 	     list_size -= strlen(name) + 1, name += strlen(name) + 1) {
 		/* our own bookkeeping is never inherited; the commit sets it */
-		if (aufsng_is_private_xattr(name))
+		if (aufsng_is_private_xattr(name) || is_posix_acl_xattr(name))
 			continue;
+		err = security_inode_copy_up_xattr(oldpath->dentry, name);
+		if (err == -ECANCELED) {
+			err = 0;
+			continue;
+		}
+		if (err < 0 && err != -EOPNOTSUPP)
+			break;
+		err = 0;
 retry:
 		size = vfs_getxattr(old_idmap, oldpath->dentry, name, value,
 				    value_size);
-		if (size == -ERANGE || (size > 0 && !value)) {
-			void *new_value;
+		if (size == -ERANGE) {
+			size = vfs_getxattr(old_idmap, oldpath->dentry,
+					    name, NULL, 0);
+			if (size >= 0 && size <= value_size)
+				goto retry;
+		}
+		if (size == -ENODATA || size == -EOPNOTSUPP ||
+		    size == -EPERM || size == -EACCES)
+			continue;
+		if (size < 0) {
+			err = size;
+			break;
+		}
+		if (size > value_size) {
+			void *new_value = kvmalloc(size, GFP_KERNEL);
 
-			/* The call above was the size probe; only -ERANGE needs a new one */
-			if (size == -ERANGE)
-				size = vfs_getxattr(old_idmap, oldpath->dentry,
-						    name, NULL, 0);
-			if (size < 0)
-				continue;
-			new_value = kvmalloc(size, GFP_KERNEL);
 			if (!new_value) {
 				err = -ENOMEM;
 				break;
@@ -87,8 +165,6 @@ retry:
 			value_size = size;
 			goto retry;
 		}
-		if (size < 0)
-			continue;
 
 		err = vfs_setxattr(new_idmap, new, name, value, size, 0);
 		if (err) {
@@ -106,37 +182,23 @@ out:
 }
 
 /*
- * Record on @upper that the lower called @name is its copy-up origin.
  * Best effort: a branch that will not hold the xattr just loses a
  * stable st_ino across eviction, which beats failing the copy-up.
  * Warned once, since the condition is per rw branch.
  */
 static void aufsng_mark_origin(struct aufsng_fs *pfs, struct dentry *upper,
-			    const struct qstr *name)
+			    const struct qstr *origin)
 {
 	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
-	int err = vfs_setxattr(idmap, upper, AUFSNG_XATTR_ORIGIN,
-			       name->name, name->len, 0);
+	int err;
 
+	if (!origin->len)
+		return;
+	err = vfs_setxattr(idmap, upper, AUFSNG_XATTR_ORIGIN, origin->name,
+			   origin->len, 0);
 	if (err)
 		pr_warn_once("aufs (aufs-ng): rw branch cannot hold the copy-up marker (%d); copied-up files get a fresh st_ino when their dentry is evicted\n",
 			     err);
-}
-
-/*
- * Was @upper copied up under @name?  The stored name scopes an
- * inode-wide xattr to one name, so a second link or a renamed name
- * does not match.  A value too big for @buf fails the compare.
- */
-bool aufsng_has_origin(struct aufsng_fs *pfs, struct dentry *upper,
-		    const struct qstr *name)
-{
-	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
-	char buf[NAME_MAX];
-	ssize_t len;
-
-	len = vfs_getxattr(idmap, upper, AUFSNG_XATTR_ORIGIN, buf, sizeof(buf));
-	return len == name->len && !memcmp(buf, name->name, len);
 }
 
 static int aufsng_set_attr_from(struct aufsng_fs *pfs, struct dentry *upper,
@@ -170,6 +232,112 @@ static int aufsng_set_attr_from(struct aufsng_fs *pfs, struct dentry *upper,
 	return err;
 }
 
+unsigned int aufsng_read_protattr(struct aufsng_fs *pfs, struct dentry *upper)
+{
+	unsigned int flags = 0;
+	char buf[4];
+	ssize_t len, i;
+
+	if (!upper || !d_is_dir(upper))
+		return 0;
+	scoped_with_creds(pfs->creator_cred)
+		len = vfs_getxattr(mnt_idmap(aufsng_upper_mnt(pfs)), upper,
+				   AUFSNG_XATTR_PROTATTR, buf, sizeof(buf));
+	for (i = 0; i < len; i++) {
+		if (buf[i] == 'a')
+			flags |= S_APPEND;
+		else if (buf[i] == 'i')
+			flags |= S_IMMUTABLE;
+	}
+	return flags;
+}
+
+void aufsng_publish_upper(struct inode *inode, struct dentry *upper)
+{
+	struct aufsng_inode *oi = AUFSNG_I(inode);
+
+	WRITE_ONCE(oi->protflags,
+		   aufsng_read_protattr(AUFSNG_FS(inode->i_sb), upper));
+	WRITE_ONCE(oi->upperdentry, upper);
+	aufsng_copyattr(inode);
+}
+
+static void aufsng_set_protattr(struct aufsng_fs *pfs, struct dentry *upper,
+				u32 flags)
+{
+	char buf[2];
+	int len = 0, err;
+
+	if (flags & FS_APPEND_FL)
+		buf[len++] = 'a';
+	if (flags & FS_IMMUTABLE_FL)
+		buf[len++] = 'i';
+	if (!len)
+		return;
+	err = vfs_setxattr(mnt_idmap(aufsng_upper_mnt(pfs)), upper,
+			   AUFSNG_XATTR_PROTATTR, buf, len, 0);
+	if (err)
+		pr_warn_once("aufs (aufs-ng): rw branch cannot hold the folder flags marker (%d); copied-up folders lose immutable/append-only\n",
+			     err);
+}
+
+static int aufsng_set_fileattr(struct aufsng_fs *pfs, struct dentry *upper,
+			       u32 mask, u32 flags)
+{
+	struct file_kattr cur = {}, set = {};
+	int err;
+
+	if (!(flags & mask))
+		return 0;
+	err = vfs_fileattr_get(upper, &cur);
+	if (err)
+		return err;
+	fileattr_fill_flags(&set, (cur.flags & ~mask) | (flags & mask));
+	return vfs_fileattr_set(mnt_idmap(aufsng_upper_mnt(pfs)), upper, &set);
+}
+
+static void aufsng_copy_fileattr(struct aufsng_fs *pfs,
+				 const struct path *lowerpath,
+				 struct dentry *upper)
+{
+	struct file_kattr fa = {};
+	int err;
+
+	if (vfs_fileattr_get(lowerpath->dentry, &fa))
+		return;
+	if (d_is_dir(upper)) {
+		aufsng_set_protattr(pfs, upper, fa.flags);
+		return;
+	}
+	aufsng_set_fileattr(pfs, upper, FS_SYNC_FL | FS_NOATIME_FL, fa.flags);
+	err = aufsng_set_fileattr(pfs, upper, FS_APPEND_FL | FS_IMMUTABLE_FL,
+				  fa.flags);
+	if (err)
+		pr_warn_once("aufs (aufs-ng): rw branch cannot hold file flags (%d); copied-up files lose immutable/append-only\n",
+			     err);
+}
+
+static int aufsng_set_size(struct aufsng_fs *pfs, struct dentry *upper,
+			   loff_t size)
+{
+	struct vfsmount *mnt = aufsng_upper_mnt(pfs);
+	struct iattr attr = {
+		.ia_valid = ATTR_SIZE,
+		.ia_size = size,
+	};
+	int err;
+
+	err = mnt_want_write(mnt);
+	if (err)
+		return err;
+	inode_lock(d_inode(upper));
+	err = notify_change(mnt_idmap(mnt), upper, &attr, NULL);
+	inode_unlock(d_inode(upper));
+	mnt_drop_write(mnt);
+
+	return err;
+}
+
 static int aufsng_copy_data(struct aufsng_fs *pfs, const struct path *lowerpath,
 			 struct dentry *work, loff_t len)
 {
@@ -178,8 +346,11 @@ static int aufsng_copy_data(struct aufsng_fs *pfs, const struct path *lowerpath,
 		.dentry = work,
 	};
 	struct file *in, *out;
-	loff_t pos_in = 0, pos_out = 0;
+	loff_t pos = 0, end = 0;
 	int err = 0;
+
+	if (!len)
+		return 0;
 
 	in = kernel_file_open(lowerpath, O_RDONLY | O_LARGEFILE,
 			      pfs->creator_cred);
@@ -192,6 +363,9 @@ static int aufsng_copy_data(struct aufsng_fs *pfs, const struct path *lowerpath,
 		return PTR_ERR(out);
 	}
 
+	if (vfs_clone_file_range(in, 0, out, 0, len, 0) == len)
+		goto out;
+
 	/*
 	 * COPY_FILE_SPLICE lets the VFS handle the cross-sb case, falling
 	 * back to an in-kernel splice - no bounce buffer, and the policy
@@ -199,18 +373,37 @@ static int aufsng_copy_data(struct aufsng_fs *pfs, const struct path *lowerpath,
 	 * the copy-up + rename pair has no crash consistency anyway, and
 	 * flushing would serialize every copy-up on the device.
 	 */
-	while (pos_in < len) {
-		ssize_t bytes = vfs_copy_file_range(in, pos_in, out, pos_out,
-						    len - pos_in,
-						    COPY_FILE_SPLICE);
+	while (pos < len) {
+		ssize_t bytes;
+
+		if (pos >= end) {
+			loff_t data = vfs_llseek(in, pos, SEEK_DATA);
+
+			end = len;
+			if (data == -ENXIO || data >= len)
+				break;
+			if (data >= 0) {
+				loff_t hole = vfs_llseek(in, data, SEEK_HOLE);
+
+				pos = data;
+				if (hole > data && hole < len)
+					end = hole;
+			}
+		}
+
+		bytes = vfs_copy_file_range(in, pos, out, pos, end - pos,
+					    COPY_FILE_SPLICE);
 		if (bytes <= 0) {
 			err = bytes < 0 ? bytes : -EIO;
 			break;
 		}
-		pos_in += bytes;
-		pos_out += bytes;
+		pos += bytes;
 	}
+	if (!err && pos < len)
+		err = i_size_read(file_inode(in)) < len ? -EIO :
+		      aufsng_set_size(pfs, work, len);
 
+out:
 	fput(out);
 	fput(in);
 	return err;
@@ -251,20 +444,12 @@ static struct dentry *aufsng_copy_up_prep_regular(struct aufsng_fs *pfs,
 	 * failing this file's copy-up for good.
 	 */
 	for (tries = 0; ; tries++) {
-		snprintf(tmpbuf, 32, ".wh..wh.pxu%u",
-			 atomic_inc_return(&aufsng_tmpfile_seq));
-		*tmp = QSTR(tmpbuf);
-
-		work = start_creating_noperm(pupper, tmp);
-		if (IS_ERR(work))
-			goto out_drop;
-		if (!d_is_positive(work))
+		aufsng_whtmp_name(tmpbuf, tmp);
+		work = aufsng_create_slot(pupper, tmp);
+		if (!IS_ERR(work))
 			break;
-		end_dirop(work);
-		if (tries >= 16) {
-			work = ERR_PTR(-EEXIST);
+		if (PTR_ERR(work) != -EEXIST || tries >= 16)
 			goto out_drop;
-		}
 	}
 	err = vfs_create(idmap, work, S_IFREG | 0600, NULL);
 	if (err) {
@@ -295,6 +480,7 @@ out_drop:
  */
 static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
 				      const struct qstr *name,
+				      const struct qstr *origin,
 				      const struct path *lowerpath,
 				      struct dentry *pupper,
 				      struct dentry *work)
@@ -313,14 +499,14 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
 	err = vfs_getattr(lowerpath, &stat,
 			  STATX_BASIC_STATS, AT_STATX_SYNC_AS_STAT);
 	if (!err)
-		err = aufsng_copy_xattr(pfs, lowerpath, work);
+		err = aufsng_copy_xattr(pfs, lowerpath, work, &stat.mode);
 	if (!err)
 		err = aufsng_set_attr_from(pfs, work, &stat);
 	if (err)
 		return err;
 
 	/* before the rename: the name never appears unmarked */
-	aufsng_mark_origin(pfs, work, name);
+	aufsng_mark_origin(pfs, work, origin);
 
 	/*
 	 * No whiteout can sit at the target: the name was visible to the
@@ -350,6 +536,8 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
 	}
 	err = vfs_rename(&rd);
 	end_renaming(&rd);
+	if (!err)
+		aufsng_copy_fileattr(pfs, lowerpath, work);
 	return err;
 }
 
@@ -359,12 +547,13 @@ static int aufsng_copy_up_commit_regular(struct aufsng_fs *pfs,
  */
 static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 					  const struct qstr *name,
+					  const struct qstr *origin,
 					  const struct path *lowerpath,
 					  struct dentry *pupper,
-					  const struct kstat *stat)
+					  struct kstat *stat)
 {
 	AUFSNG_IDMAP *idmap = mnt_idmap(aufsng_upper_mnt(pfs));
-	struct dentry *slot, *upper = NULL;
+	struct dentry *upper;
 	DEFINE_DELAYED_CALL(done);
 	const char *link = NULL;
 	int err;
@@ -375,46 +564,20 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 			return ERR_CAST(link);
 	}
 
-	slot = aufsng_create_slot(pupper, name);
-	if (IS_ERR(slot)) {
-		do_delayed_call(&done);
-		return slot;
-	}
-
-	switch (stat->mode & S_IFMT) {
-	case S_IFDIR:
-		upper = vfs_mkdir(idmap, d_inode(pupper), slot,
-				  stat->mode, NULL);
-		if (IS_ERR(upper)) {
-			/* vfs_mkdir consumed the dentry and the lock */
-			do_delayed_call(&done);
-			return upper;
-		}
-		slot = upper;
-		break;
-	case S_IFLNK:
-		err = vfs_symlink(idmap, d_inode(pupper), slot, link, NULL);
-		if (err)
-			goto out_end;
-		break;
-	default:
-		err = vfs_mknod(idmap, d_inode(pupper), slot, stat->mode,
-				stat->rdev, NULL);
-		if (err)
-			goto out_end;
-		break;
-	}
-
-	upper = dget(slot);
-	end_dirop(slot);
+	upper = aufsng_make_object(idmap, pupper, name, stat->mode, stat->rdev,
+				   link);
 	do_delayed_call(&done);
+	if (IS_ERR(upper))
+		return upper;
 
-	err = aufsng_copy_xattr(pfs, lowerpath, upper);
+	err = aufsng_copy_xattr(pfs, lowerpath, upper, &stat->mode);
 	if (!err)
 		err = aufsng_set_attr_from(pfs, upper, stat);
 	/* Directories are keyed by their merged stack; a marker is never read */
 	if (!err && !S_ISDIR(stat->mode))
-		aufsng_mark_origin(pfs, upper, name);
+		aufsng_mark_origin(pfs, upper, origin);
+	if (!err)
+		aufsng_copy_fileattr(pfs, lowerpath, upper);
 	if (err) {
 		/*
 		 * The cleanup the temp+rename scheme gives the file path
@@ -435,38 +598,29 @@ static struct dentry *aufsng_copy_up_inplace(struct aufsng_fs *pfs,
 		return ERR_PTR(rerr ? -EIO : err);
 	}
 	return upper;
-
-out_end:
-	end_dirop(slot);
-	do_delayed_call(&done);
-	return ERR_PTR(err);
 }
 
 /* copy up one object whose parent already has an upper dir */
-static int aufsng_copy_up_one(struct dentry *dentry)
+static int aufsng_copy_up_one(struct dentry *dentry, loff_t max_size)
 {
 	struct inode *inode = d_inode(dentry);
 	struct aufsng_inode *oi = AUFSNG_I(inode);
 	struct aufsng_fs *pfs = AUFSNG_FS(dentry->d_sb);
-	struct dentry *pupper = aufsng_upperdentry(d_inode(dentry->d_parent));
+	struct dentry *parent, *pupper;
+	const struct cred *old_cred = NULL;
+	struct cred *cu_cred = NULL;
 	struct aufsng_entry *oe;
 	struct path lowerpath;
 	struct kstat stat;
 	struct dentry *upper;
 	struct dentry *work = NULL;
 	struct name_snapshot ns;
-	char tmpbuf[32];
+	struct qstr origin;
+	char *opath = NULL;
+	char tmpbuf[NAME_MAX + 1];
 	struct qstr tmpq;
 	int err;
 
-	/*
-	 * Nothing pins the parent's upper between the caller's walk and
-	 * this sample: under udba=reval a lookup can shed it.  -ESTALE,
-	 * not a WARN - this is reachable from an ordinary open, and the
-	 * retry loop copies the parent up again.
-	 */
-	if (!pupper)
-		return -ESTALE;
 	if (READ_ONCE(oi->upperdentry))
 		return 0;
 	/*
@@ -475,6 +629,25 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	 */
 	if (d_unhashed(dentry) || !inode->i_nlink)
 		return -ENOENT;
+
+	parent = dget_parent(dentry);
+	pupper = dget(aufsng_upperdentry(d_inode(parent)));
+	/*
+	 * Nothing pins the parent's upper between the caller's walk and
+	 * this sample: under udba=reval a lookup can shed it.  -ESTALE,
+	 * not a WARN - this is reachable from an ordinary open, and the
+	 * retry loop copies the parent up again.
+	 */
+	if (!pupper) {
+		dput(parent);
+		return -ESTALE;
+	}
+
+	err = security_inode_copy_up(dentry, &cu_cred);
+	if (err < 0)
+		goto out_parent;
+	if (cu_cred)
+		old_cred = override_creds(cu_cred);
 
 	/*
 	 * The lower source is sampled without oi->lock: safe to READ (it
@@ -487,7 +660,8 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	oe = AUFSNG_I_E(inode);
 	if (!oe || !oe->numlower) {
 		rcu_read_unlock();
-		return -ENOENT;
+		err = -ENOENT;
+		goto out_parent;
 	}
 	lowerpath.mnt = oe->lowerstack[0].mnt;
 	lowerpath.dentry = oe->lowerstack[0].dentry;
@@ -502,7 +676,8 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	/* the data-filled temp is built before any lock (see prep_regular) */
 	if (S_ISREG(stat.mode)) {
 		work = aufsng_copy_up_prep_regular(pfs, &lowerpath, pupper,
-						stat.size, &tmpq, tmpbuf);
+						min(stat.size, max_size),
+						&tmpq, tmpbuf);
 		if (IS_ERR(work)) {
 			err = PTR_ERR(work);
 			goto out_path;
@@ -519,6 +694,16 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	 * unlink an unrelated object.
 	 */
 	take_dentry_name_snapshot(&ns, dentry);
+	origin = QSTR_LEN(NULL, 0);
+	if (!S_ISDIR(stat.mode)) {
+		opath = __getname();
+		if (opath) {
+			char *p = aufsng_origin_path(parent, &ns.name, opath);
+
+			if (!IS_ERR(p))
+				origin = QSTR_LEN(p, strlen(p));
+		}
+	}
 
 	/* sb_writers ranks before oi->lock, as in every mutation path */
 	err = mnt_want_write(aufsng_upper_mnt(pfs));
@@ -558,23 +743,22 @@ static int aufsng_copy_up_one(struct dentry *dentry)
 	}
 
 	if (work) {
-		err = aufsng_copy_up_commit_regular(pfs, &ns.name, &lowerpath,
-						 pupper, work);
+		err = aufsng_copy_up_commit_regular(pfs, &ns.name, &origin,
+						 &lowerpath, pupper, work);
 		if (err)
 			goto out;
 		upper = work;
 		work = NULL;	/* committed: live under the real name now */
 	} else {
-		upper = aufsng_copy_up_inplace(pfs, &ns.name, &lowerpath, pupper,
-					    &stat);
+		upper = aufsng_copy_up_inplace(pfs, &ns.name, &origin,
+					    &lowerpath, pupper, &stat);
 		if (IS_ERR(upper)) {
 			err = PTR_ERR(upper);
 			goto out;
 		}
 	}
 
-	WRITE_ONCE(oi->upperdentry, upper);
-	aufsng_copyattr(inode);
+	aufsng_publish_upper(inode, upper);
 out:
 	mutex_unlock(&oi->lock);
 	/* a temp that was not committed (failure or lost race) goes away */
@@ -589,9 +773,18 @@ out_tmp:
 		aufsng_discard_tmp(pfs, pupper, &tmpq, tmpbuf);
 		dput(work);
 	}
+	if (opath)
+		__putname(opath);
 	release_dentry_name_snapshot(&ns);
 out_path:
 	path_put(&lowerpath);
+out_parent:
+	if (cu_cred) {
+		revert_creds(old_cred);
+		put_cred(cu_cred);
+	}
+	dput(pupper);
+	dput(parent);
 	return err;
 }
 
@@ -603,7 +796,7 @@ out_path:
  * the walk is not atomic against a rw->ro flip - ancestors copied up
  * before it stay, which is benign, and the walk still fails EROFS.
  */
-int aufsng_copy_up(struct dentry *dentry)
+int aufsng_copy_up_size(struct dentry *dentry, loff_t max_size)
 {
 	struct aufsng_fs *pfs = AUFSNG_FS(dentry->d_sb);
 	const struct cred *old_cred;
@@ -616,15 +809,19 @@ int aufsng_copy_up(struct dentry *dentry)
 		struct dentry *next = dget(dentry);
 
 		/* find the topmost ancestor still lacking an upper */
-		while (!IS_ROOT(next) &&
-		       !aufsng_upperdentry(d_inode(next->d_parent))) {
-			struct dentry *parent = dget(next->d_parent);
+		while (!IS_ROOT(next)) {
+			struct dentry *parent = dget_parent(next);
 
+			if (aufsng_upperdentry(d_inode(parent))) {
+				dput(parent);
+				break;
+			}
 			dput(next);
 			next = parent;
 		}
 
-		err = aufsng_copy_up_one(next);
+		err = aufsng_copy_up_one(next, next == dentry ? max_size :
+							       LLONG_MAX);
 		/*
 		 * -ESTALE: a removal re-pointed the source stack mid-copy.
 		 * The retry copies the survivor.
@@ -650,6 +847,11 @@ int aufsng_copy_up(struct dentry *dentry)
 
 	revert_creds(old_cred);
 	return err;
+}
+
+int aufsng_copy_up(struct dentry *dentry)
+{
+	return aufsng_copy_up_size(dentry, LLONG_MAX);
 }
 
 /*

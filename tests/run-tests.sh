@@ -13,8 +13,9 @@ guest_main() {
 	$M tmpfs tmpfs /dev
 	mknod /dev/null c 1 3 2>/dev/null
 	$M tmpfs tmpfs /mnt
+	$M sysfs sysfs /sys
 
-	N=0; TOTAL=142; PASS=0; FAIL=0
+	N=0; TOTAL=205; PASS=0; FAIL=0
 	ok()  { N=$((N+1)); PASS=$((PASS+1))
 		printf '%d/%d - %s... \033[1;32mPASSED\033[0m\n' "$N" "$TOTAL" "$1"; }
 	bad() { N=$((N+1)); FAIL=$((FAIL+1))
@@ -28,8 +29,15 @@ guest_main() {
 			kill -0 "$2" 2>/dev/null || return 1
 			sleep .02
 		done; return 1; }
+	wait_until() { local i
+		for i in $(seq 1 250); do
+			"$@" 2>/dev/null && return 0
+			sleep .02
+		done; return 1; }
 	checkfail() { local desc="$1"; shift
 		if "$@" >/dev/null 2>&1; then bad "$desc"; else ok "$desc"; fi; }
+	si_of() { sed -n "s|.* $1 aufs .*si=\([0-9a-f]*\).*|\1|p" /proc/mounts; }
+	nbr_of() { ls /sys/fs/aufs/si_$1 | grep -c '^br'; }
 
 	W=/mnt/w; L1=/mnt/l1; L2=/mnt/l2; L3=/mnt/l3; U=/mnt/union
 	mkdir -p $W $L1 $L2 $L3 $U
@@ -169,13 +177,15 @@ guest_main() {
 	echo "=== 11. add/del + pinned cwd stress (race regression) ==="
 	( cd $U/dir && for i in $(seq 1 400); do stat $U >/dev/null 2>&1; stat . >/dev/null 2>&1; ls $U/bin >/dev/null 2>&1; cat /proc/mounts >/dev/null 2>&1; done ) &
 	SPID=$!
+	sfail=0
 	for i in $(seq 1 25); do
-		$M aufs aufs $U "add=1:$L3=rr" 32 2>/dev/null
+		$M aufs aufs $U "add=1:$L3=rr" 32 2>/dev/null || sfail=$((sfail+1))
 		stat $U >/dev/null 2>&1; ls $U >/dev/null 2>&1
-		$M aufs aufs $U "del=$L3" 32 2>/dev/null
+		$M aufs aufs $U "del=$L3" 32 2>/dev/null || sfail=$((sfail+1))
 	done
 	wait $SPID
-	ok "add/del stress with pinned cwd survived"
+	[ $sfail = 0 ] && ok "add/del stress with pinned cwd survived" \
+		|| bad "add/del stress with pinned cwd survived ($sfail remounts failed)"
 
 	echo "=== 12. lookup/readdir agreement after add ==="
 	mkdir -p $L3/dir; echo l3wins > $L3/dir/file
@@ -197,6 +207,23 @@ guest_main() {
 	grep -q winside $U/wdir/wfile 2>/dev/null \
 		&& ok "dir returns after branch removal" || bad "dir returns after branch removal"
 	rm -f $L3/.wh.wdir
+	mkdir -p $L1/cdir; echo cinside > $L1/cdir/cfile
+	touch $U/cdir/cnew
+	cat $U/cdir/cfile >/dev/null
+	exec 8<$U/cdir
+	touch $L3/.wh.cdir
+	$M aufs aufs $U "add=1:$L3=rr" 32
+	checkfail "whiteout in added branch hides lower files of a copied-up dir" \
+		test -e $U/cdir/cfile
+	cls=$(ls $U/cdir) && ! printf '%s\n' "$cls" | grep -q '^cfile$' \
+		&& ok "readdir of the copied-up dir agrees after add" \
+		|| bad "readdir of the copied-up dir agrees after add"
+	check "copied-up dir keeps its own files after add" test -e $U/cdir/cnew
+	$M aufs aufs $U "del=$L3" 32
+	check "lower files of the copied-up dir return after branch removal" \
+		grep -q cinside $U/cdir/cfile
+	exec 8<&-
+	rm -f $L3/.wh.cdir
 
 	echo "=== 14. branch add shadows a cached dir with a file ==="
 	mkdir -p $L1/sdir; echo sinside > $L1/sdir/sfile
@@ -223,6 +250,14 @@ guest_main() {
 	test -f $W/.wh.odir && bad "whiteout rolled back on failed rmdir" \
 		|| ok "whiteout rolled back on failed rmdir"
 	mv $W/odir-renamed $W/odir                       # restore
+	echo upper-only > $U/oobren
+	cat $U/oobren >/dev/null
+	mv $W/oobren $W/oobren2
+	checkfail "out-of-band rename of an upper-only file drops the old name" \
+		test -e $U/oobren
+	check "out-of-band rename of an upper-only file shows the new name" \
+		grep -q upper-only $U/oobren2
+	rm -f $W/oobren2
 
 	echo "=== 16. copy-up fidelity: data, mode, owner, st_ino ==="
 	# A multi-block file (~288 KiB) so the copy-up data loop runs many
@@ -441,9 +476,7 @@ guest_main() {
 
 	echo "=== 28. lower branch declared rw is demoted, and warned about ==="
 	# AUFS grammar allows "=rw" on any branch; aufs-ng only ever writes
-	# branch 0, so a lower "=rw" is accepted but clamped read-only.  The
-	# branch modes are not echoed to userspace anywhere, so the kernel
-	# log warning is the only notice the demotion happened.
+	# branch 0, so a lower "=rw" is accepted but clamped read-only.
 	mkdir -p /mnt/dw /mnt/dl /mnt/du
 	$M tmpfs tmpfs /mnt/dw; $M tmpfs tmpfs /mnt/dl
 	echo lowerdata > /mnt/dl/lf
@@ -460,6 +493,8 @@ guest_main() {
 	echo new > /mnt/du/lf
 	check "write to a lower-=rw name lands in branch 0" grep -q new /mnt/dw/lf
 	check "the demoted lower branch stays untouched"    grep -q lowerdata /mnt/dl/lf
+	check "sysfs shows the demoted lower as ro" \
+		grep -qx "/mnt/dl=ro" /sys/fs/aufs/si_$(si_of /mnt/du)/br1
 	$M -u /mnt/du
 
 	echo "=== 29. noxino and si= accepted at mount time (aufs compatibility) ==="
@@ -570,9 +605,6 @@ for e in os.scandir(sys.argv[1]):
 		&& ok "readdir's d_ino agrees with stat on an opaque dir" \
 		|| bad "readdir's d_ino agrees with stat on an opaque dir ($(dino $U opqdir) vs $(stat -c %i $U/opqdir))"
 
-	# the marker records the NAME it was copied up under, which is what
-	# scopes a per-inode xattr to one name: moving a copied-up file onto
-	# a name a lower also provides must not hand it that lower's identity
 	echo lower-mvt > $L1/mvtarget
 	echo lower-mvs > $L1/mvsrc
 	ino_mvt=$(stat -c %i $U/mvtarget)
@@ -592,6 +624,43 @@ for e in os.scandir(sys.argv[1]):
 	drop_caches
 	checkfail "a link onto a lower's name keeps its own identity" \
 		same_ino $U/lnname "$ino_lnn"
+
+	echo lower-hl > $L1/hlsrc
+	ln $U/hlsrc $U/hlsame
+	mkdir $U/hlnew
+	ln $U/hlsrc $U/hlnew/hlother
+	ino_hl=$(stat -c %i $U/hlsrc)
+	check "a link to a layer file has the same st_ino" \
+		same_ino $U/hlsame "$ino_hl"
+	drop_caches
+	check "a link to a layer file has the same st_ino after a cache drop" \
+		same_ino $U/hlsame "$ino_hl"
+	check "a link in another folder has the same st_ino after a cache drop" \
+		same_ino $U/hlnew/hlother "$ino_hl"
+	[ "$(dino $U hlsame)" = "$ino_hl" ] \
+		&& ok "readdir's d_ino agrees with stat on a link" \
+		|| bad "readdir's d_ino agrees with stat on a link ($(dino $U hlsame) vs $ino_hl)"
+	[ "$(dino $U/hlnew hlother)" = "$ino_hl" ] \
+		&& ok "readdir's d_ino agrees with stat on a link in a new folder" \
+		|| bad "readdir's d_ino agrees with stat on a link in a new folder ($(dino $U/hlnew hlother) vs $ino_hl)"
+	[ "$(find $U -maxdepth 2 -samefile $U/hlsrc | wc -l)" = 3 ] \
+		&& ok "find -samefile sees every name of a link" \
+		|| bad "find -samefile sees every name of a link ($(find $U -maxdepth 2 -samefile $U/hlsrc | wc -l))"
+	rm $U/hlsrc
+	drop_caches
+	check "a link keeps its st_ino after the first name is deleted" \
+		same_ino $U/hlsame "$ino_hl"
+
+	echo lower-mvk > $L1/mvkeep
+	ino_mvk=$(stat -c %i $U/mvkeep)
+	echo copied-up > $U/mvkeep
+	mv $U/mvkeep $U/hlnew/mvkept
+	drop_caches
+	check "a renamed copied-up file keeps its st_ino after a cache drop" \
+		same_ino $U/hlnew/mvkept "$ino_mvk"
+	[ "$(dino $U/hlnew mvkept)" = "$ino_mvk" ] \
+		&& ok "readdir's d_ino agrees with stat on a renamed file" \
+		|| bad "readdir's d_ino agrees with stat on a renamed file ($(dino $U/hlnew mvkept) vs $ino_mvk)"
 
 	# a lower whose file has two names: the shared union inode stays
 	# reachable through the sibling, so the delete cannot retire it -
@@ -622,6 +691,8 @@ for e in os.scandir(sys.argv[1]):
 
 	rm -rf $L1/opqdir $W/opqdir $W/.wh.opqdir
 	rm -f $L1/cumark $L1/mvtarget $L1/mvsrc $L1/lnname $L1/lnsrc
+	rm -f $L1/hlsrc $L1/mvkeep $W/hlsame $W/.wh.hlsrc $W/.wh.mvkeep
+	rm -rf $W/hlnew
 	rm -f $L1/bin/hardrun $L1/bin/hardsib $L1/bin/mvold
 	rm -f $W/cumark $W/mvtarget $W/lnname $W/lnsrc $W/.wh.lnname
 	rm -f $W/bin/hardrun $W/bin/mvold $W/bin/.wh.hardrun
@@ -632,6 +703,8 @@ for e in os.scandir(sys.argv[1]):
 	# plain sibling directories, which is all a branch has to be.
 	MANY=140
 	mkdir -p /mnt/many
+	usi=$(si_of $U)
+	nbr=$(nbr_of $usi)
 	i=1
 	while [ $i -le $MANY ]; do
 		mkdir -p /mnt/many/b$i
@@ -645,6 +718,10 @@ for e in os.scandir(sys.argv[1]):
 	# add=1 always inserts on top, so the last one added owns the name
 	check "the newest of many branches wins the shared name" \
 		grep -q "^b$MANY\$" $U/manyfile
+	[ "$(nbr_of $usi)" = $((nbr + MANY)) ] \
+		&& [ "$(cat /sys/fs/aufs/si_$usi/br1)" = "/mnt/many/b$MANY=rr" ] \
+		&& ok "sysfs lists all $MANY added branches, newest as br1" \
+		|| bad "sysfs lists all $MANY added branches, newest as br1"
 	# Readers with fixed line buffers fail once a mountinfo line fills
 	# 4096 bytes, which printing every branch used to do.
 	len=$(awk -v m=$U '$5 == m { print length($0); exit }' /proc/self/mountinfo)
@@ -662,6 +739,9 @@ for e in os.scandir(sys.argv[1]):
 	[ $i -eq 0 ] \
 		&& ok "all $MANY branches removed again" \
 		|| bad "all $MANY branches removed again (del $i failed)"
+	[ "$(nbr_of $usi)" = $nbr ] \
+		&& ok "sysfs drops the removed branches" \
+		|| bad "sysfs drops the removed branches"
 	checkfail "the shared name is gone with the branches" test -e $U/manyfile
 	# every slot is free now: the next add must reuse one, not grow
 	$M aufs aufs $U "add=1:/mnt/many/b1=rr" 32 \
@@ -781,54 +861,93 @@ for e in os.scandir(sys.argv[1]):
 		|| bad "truncate succeeds once the binary exited"
 	$M -u /mnt/su
 
-	echo "=== 34. inotify-pinned directory generations survive branch removal ==="
-	# inotify holds only the union inode, not its dentry.  Drop the
-	# dentry before an add so the old generation cannot be spliced to
-	# the new branch; a fresh lookup after the add then creates a second
-	# generation.  Removal makes both converge on L1/watchdir.
-	mkdir -p $L1/watchdir $L3/watchdir
+	echo "=== 34. an inotify watch on a merged directory survives branch add and removal ==="
+	mkdir -p $L1/watchdir $L3/watchdir $L1/rodir $L3/rodir
 	echo base > $L1/watchdir/base
 	echo added > $L3/watchdir/added
 	ready1=/tmp/aufsng-ready1.$$; ready2=/tmp/aufsng-ready2.$$
-	python3 -c 'import ctypes,os,sys,time
+	evlog=/tmp/aufsng-ev.$$; evlog2=/tmp/aufsng-ev2.$$
+	inotify_log() { exec python3 -c 'import ctypes,os,struct,sys
 libc=ctypes.CDLL(None, use_errno=True)
 fd=libc.inotify_init1(os.O_CLOEXEC)
 if fd < 0: raise OSError(ctypes.get_errno(), "inotify_init1")
 wd=libc.inotify_add_watch(fd, os.fsencode(sys.argv[1]), 0xfff)
 if wd < 0: raise OSError(ctypes.get_errno(), "inotify_add_watch")
 open(sys.argv[2], "w").close()
-time.sleep(60)' "$U/watchdir" "$ready1" & watch1=$!
+f=open(sys.argv[3], "ab", 0)
+while True:
+    b=os.read(fd, 4096); o=0
+    while o < len(b):
+        mask,ck,ln=struct.unpack_from("III", b, o+4)
+        name=b"<delete-self>" if mask & 0x400 else b[o+16:o+16+ln].rstrip(b"\0")
+        f.write(name+b"\n"); o+=16+ln' "$@"; }
+	inotify_log "$U/watchdir" "$ready1" "$evlog" & watch1=$!
 	wait_file "$ready1" "$watch1" || bad "precondition: first inotify watch did not start"
+	inotify_log "$U/rodir" "$ready2" "$evlog2" & watch2=$!
+	wait_file "$ready2" "$watch2" || bad "precondition: second inotify watch did not start"
 	ino_before=$(stat -c %i $U/watchdir)
+	ino_ro=$(stat -c %i $U/rodir)
 	drop_caches
-	$M aufs aufs $U "add=1:$L3=rr" 32 || bad "remount add (inotify dir generations)"
+	$M aufs aufs $U "add=1:$L3=rr" 32 || bad "remount add (inotify watched dir)"
 	ino_added=$(stat -c %i $U/watchdir)
 	[ "$ino_before" != "$ino_added" ] \
-		&& ok "cache drop plus add creates the pinned directory generation split" \
-		|| bad "cache drop plus add creates the pinned directory generation split"
-	python3 -c 'import ctypes,os,sys,time
-libc=ctypes.CDLL(None, use_errno=True)
-fd=libc.inotify_init1(os.O_CLOEXEC)
-if fd < 0: raise OSError(ctypes.get_errno(), "inotify_init1")
-wd=libc.inotify_add_watch(fd, os.fsencode(sys.argv[1]), 0xfff)
-if wd < 0: raise OSError(ctypes.get_errno(), "inotify_add_watch")
-open(sys.argv[2], "w").close()
-time.sleep(60)' "$U/watchdir" "$ready2" & watch2=$!
-	wait_file "$ready2" "$watch2" || bad "precondition: second inotify watch did not start"
+		&& ok "add re-numbers the watched directory to the added branch" \
+		|| bad "add re-numbers the watched directory to the added branch"
+	: > $U/watchdir/after-add
+	wait_until grep -qx after-add "$evlog" \
+		&& ok "a watch on a merged directory still gets events after an add" \
+		|| bad "a watch on a merged directory still gets events after an add"
 	$M aufs aufs $U "del=$L3" 32 \
-		&& ok "removal succeeds with two inotify-pinned directory generations" \
-		|| bad "removal succeeds with two inotify-pinned directory generations"
+		&& ok "removal succeeds with an inotify-watched directory" \
+		|| bad "removal succeeds with an inotify-watched directory"
 	check "surviving lower directory remains visible after removal" grep -q base $U/watchdir/base
 	checkfail "removed branch content disappears from the merged directory" test -e $U/watchdir/added
 	[ "$(stat -c %i $U/watchdir)" = "$ino_before" ] \
 		&& ok "inode number returns to the surviving lower's" \
 		|| bad "inode number returns to the surviving lower's"
+	: > $U/watchdir/after-del
+	wait_until grep -qx after-del "$evlog" \
+		&& ok "a watch on a merged directory still gets events after a removal" \
+		|| bad "a watch on a merged directory still gets events after a removal"
+	[ "$(stat -c %i $U/rodir)" = "$ino_ro" ] \
+		&& ok "a watched lower-only directory gets its number back after a removal" \
+		|| bad "a watched lower-only directory gets its number back after a removal"
+	: > $U/rodir/after-del
+	wait_until grep -qx after-del "$evlog2" \
+		&& ok "a watch on a lower-only directory still gets events after a removal" \
+		|| bad "a watch on a lower-only directory still gets events after a removal"
 	kill -0 "$watch1" 2>/dev/null && kill -0 "$watch2" 2>/dev/null \
 		&& ok "both inotify users remain alive across branch removal" \
 		|| bad "both inotify users remain alive across branch removal"
 	kill "$watch1" "$watch2" 2>/dev/null; wait "$watch1" "$watch2" 2>/dev/null
-	rm -f "$ready1" "$ready2"
-	rm -rf $L1/watchdir $L3/watchdir
+	rm -f "$ready1" "$ready2" "$evlog" "$evlog2"
+	rm -rf $L1/watchdir $L3/watchdir $W/watchdir $L1/rodir $L3/rodir $W/rodir
+
+	H1=/mnt/h1; H2=/mnt/h2; mkdir -p $H1 $H2
+	$M tmpfs tmpfs $H1; $M tmpfs tmpfs $H2
+	mkdir -p $L1/hidedir $H2/hidedir
+	echo base > $L1/hidedir/base
+	echo new > $H2/hidedir/new
+	: > $H1/.wh.hidedir
+	inotify_log "$U/hidedir" "$ready1" "$evlog" & watch1=$!
+	wait_file "$ready1" "$watch1" || bad "precondition: hidden-dir inotify watch did not start"
+	drop_caches
+	$M aufs aufs $U "add=1:$H1=rr" 32 || bad "remount add (whiteout over watched dir)"
+	wait_until grep -qx '<delete-self>' "$evlog" \
+		&& ok "a watched directory hidden by an add reports itself deleted" \
+		|| bad "a watched directory hidden by an add reports itself deleted"
+	checkfail "the hidden directory is gone from the union" test -e $U/hidedir
+	$M aufs aufs $U "add=1:$H2=rr" 32 || bad "remount add (re-provide hidden dir)"
+	check "a later add provides the directory again" test -f $U/hidedir/new
+	checkfail "the whiteout still hides the old lower's files" test -e $U/hidedir/base
+	$M aufs aufs $U "del=$H2" 32 || bad "remount del (re-provided hidden dir)"
+	$M aufs aufs $U "del=$H1" 32 || bad "remount del (whiteout over watched dir)"
+	check "the old lower's files come back once the whiteout is removed" \
+		grep -q base $U/hidedir/base
+	kill "$watch1" 2>/dev/null; wait "$watch1" 2>/dev/null
+	rm -f "$ready1" "$evlog"
+	rm -rf $L1/hidedir
+	$M -u $H1; $M -u $H2
 
 	echo "=== 35. a deleted-but-pinned directory stays deleted across branch removal ==="
 	mkdir -p $L1/gonedir $L3/gonedir
@@ -883,6 +1002,167 @@ while True:
 	kill "$pin4" "$watch4" 2>/dev/null; wait "$pin4" "$watch4" 2>/dev/null
 	rm -f "$ready" "$gone" "$pinned"
 
+	echo "=== 37. POSIX ACLs of a branch are enforced and kept ==="
+	AW=/mnt/aw; AL=/mnt/al; AU=/mnt/au
+	mkdir -p $AW $AL $AU
+	$M tmpfs tmpfs $AW; $M tmpfs tmpfs $AL
+	chmod 755 $AW $AL
+	as_u() { setpriv --reuid=12345 --regid=23456 --clear-groups "$@"; }
+	nacl() { getfacl -cn "$1" 2>/dev/null | grep -c "^$2"; }
+	echo secret > $AL/deny; chown 0:23456 $AL/deny; chmod 600 $AL/deny
+	setfacl -m g::---,u:54321:r-- $AL/deny || bad "precondition: ACL on a branch file"
+	echo shared > $AL/grant; chmod 600 $AL/grant
+	setfacl -m u:12345:r-- $AL/grant
+	mkdir $AL/inherit; setfacl -d -m u:12345:rwx $AL/inherit
+	mkdir $AL/dflt $AW/dflt; echo plain > $AL/dflt/f
+	setfacl -d -m u:54321:rwx $AW/dflt
+	$M aufs aufs $AU "br:$AW=rw:$AL=ro" || bad "precondition: ACL union mount"
+	checkfail "a group denied by a branch ACL cannot read through the union" \
+		as_u cat $AU/deny
+	check "a user granted by a branch ACL can read through the union" \
+		as_u cat $AU/grant
+	[ "$(nacl $AU/grant user:12345:)" = 1 ] \
+		&& ok "getfacl through the union shows the branch ACL" \
+		|| bad "getfacl through the union shows the branch ACL"
+	check "a listed ACL xattr can be read through the union" \
+		getfattr -n system.posix_acl_access $AU/grant
+	check "setfacl through the union succeeds" setfacl -m u:12345:rw- $AU/grant
+	[ "$(nacl $AW/grant user:12345:rw-)" = 1 ] \
+		&& ok "setfacl through the union lands in the rw branch" \
+		|| bad "setfacl through the union lands in the rw branch"
+	setfacl -b $AU/grant
+	[ "$(nacl $AW/grant "user:[0-9]")" = 0 ] \
+		&& ok "setfacl -b through the union removes the ACL" \
+		|| bad "setfacl -b through the union removes the ACL"
+	touch $AU/deny
+	[ "$(nacl $AW/deny user:54321:)" = 1 ] \
+		&& ok "copy-up keeps the ACL" || bad "copy-up keeps the ACL"
+	checkfail "a group denied by an ACL still cannot read after copy-up" \
+		as_u cat $AU/deny
+	touch $AU/inherit/new
+	[ "$(nacl $AW/inherit/new user:12345:)" = 1 ] \
+		&& ok "a new file inherits a default ACL copied up from a branch" \
+		|| bad "a new file inherits a default ACL copied up from a branch"
+	touch $AU/dflt/f
+	test -f $AW/dflt/f || bad "precondition: copy-up into a folder with a default ACL"
+	[ "$(nacl $AW/dflt/f user:54321:)" = 0 ] \
+		&& ok "copy-up does not take the rw folder's default ACL" \
+		|| bad "copy-up does not take the rw folder's default ACL"
+	( umask 027; : > $AU/umfile; mkdir $AU/umdir )
+	[ "$(stat -c %a $AU/umfile 2>/dev/null)" = 640 ] \
+		&& ok "umask applies to a new file" \
+		|| bad "umask applies to a new file (mode $(stat -c %a $AU/umfile 2>/dev/null))"
+	[ "$(stat -c %a $AU/umdir 2>/dev/null)" = 750 ] \
+		&& ok "umask applies to a new folder" \
+		|| bad "umask applies to a new folder (mode $(stat -c %a $AU/umdir 2>/dev/null))"
+	$M -u $AU; $M -u $AW
+	$M ramfs ramfs $AW; chmod 755 $AW
+	$M aufs aufs $AU "br:$AW=rw:$AL=ro" || bad "precondition: union on a rw branch without ACLs"
+	touch $AU/deny
+	[ "$(stat -c %a $AW/deny 2>/dev/null)" = 600 ] \
+		&& ok "copy-up to a branch without ACLs cuts the group bits" \
+		|| bad "copy-up to a branch without ACLs cuts the group bits (mode $(stat -c %a $AW/deny 2>/dev/null))"
+	checkfail "a group denied by an ACL still cannot read after a copy-up that drops it" \
+		as_u cat $AU/deny
+	$M -u $AU; $M -u $AW; $M -u $AL
+
+	echo "=== 38. copy-up of a sparse file keeps its holes ==="
+	SL=/mnt/spl; SW=/mnt/spw; SU=/mnt/spu
+	mkdir -p $SL $SW $SU
+	$M tmpfs tmpfs $SL; $M tmpfs tmpfs $SW "size=1m"
+	truncate -s 64M $SL/sparse $SL/empty $SL/tail
+	printf data | dd of=$SL/sparse bs=4k seek=8192 conv=notrunc status=none
+	printf data | dd of=$SL/tail bs=4k seek=16383 conv=notrunc status=none
+	yes x | head -c 4194304 > $SL/full
+	$M aufs aufs $SU "br:$SW=rw:$SL=ro" || bad "precondition: sparse union mount"
+	check "copy-up of a sparse file larger than the rw branch succeeds" \
+		touch $SU/sparse
+	b=$(stat -c %b $SW/sparse 2>/dev/null)
+	[ "$b" -le 64 ] 2>/dev/null \
+		&& ok "sparse copy-up writes only the data" \
+		|| bad "sparse copy-up writes only the data ($b blocks)"
+	check "sparse copy-up keeps size and data" cmp -s $SW/sparse $SL/sparse
+	touch $SU/empty
+	b=$(stat -c %s:%b $SW/empty 2>/dev/null)
+	[ "$b" = 67108864:0 ] \
+		&& ok "copy-up of a file that is all hole keeps its size" \
+		|| bad "copy-up of a file that is all hole keeps its size ($b)"
+	touch $SU/tail
+	b=$(stat -c %b $SW/tail 2>/dev/null)
+	cmp -s $SW/tail $SL/tail && [ "$b" -le 64 ] 2>/dev/null \
+		&& ok "copy-up of a file with data after a hole up to its end" \
+		|| bad "copy-up of a file with data after a hole up to its end ($b blocks)"
+	( : > $SU/full ) 2>/dev/null \
+		&& ok "truncating open of a file larger than the rw branch succeeds" \
+		|| bad "truncating open of a file larger than the rw branch succeeds"
+	[ "$(stat -c %s $SW/full 2>/dev/null)" = 0 ] \
+		&& ok "truncating open leaves an empty upper copy" \
+		|| bad "truncating open leaves an empty upper copy ($(stat -c %s $SW/full 2>/dev/null))"
+	$M -u $SU; $M -u $SW; $M -u $SL
+
+	echo "=== 39. branch list in /sys/fs/aufs/si_<id>/br<N> ==="
+	SY=/mnt/sy
+	mkdir -p $SY/w $SY/a $SY/b $SY/b2 "$SY/c d" $SY/u
+	for d in $SY/w $SY/a $SY/b "$SY/c d"; do $M tmpfs tmpfs "$d"; done
+	(cd /mnt && $M aufs aufs $SY/u "br:sy/w=rw:sy/a=rr:$SY/b=ro") \
+		|| bad "precondition: sysfs union mount"
+	si=$(si_of $SY/u)
+	SD=/sys/fs/aufs/si_$si
+	brs() { local i=0 out=
+		while [ -e $SD/br$i ]; do out="$out$(cat $SD/br$i)|"; i=$((i+1)); done
+		echo "$out"; }
+	brs_is() { [ "$(brs)" = "$1" ] && ok "$2" || bad "$2 ($(brs))"; }
+	C="$SY/c\\040d=rr"
+	check "the si= id names a folder in /sys/fs/aufs" test -n "$si" -a -d $SD
+	brs_is "$SY/w=rw|$SY/a=rr|$SY/b=ro|" \
+		"br0..brN list the mount's branches as absolute paths and modes"
+	$M aufs aufs $SY/u "add=1:$SY/c d=rr" 32 || bad "precondition: sysfs add"
+	brs_is "$SY/w=rw|$C|$SY/a=rr|$SY/b=ro|" \
+		"an added branch shows as br1, with a space escaped"
+	$M aufs aufs $SY/u "add=1:$SY/a=ro" 32
+	brs_is "$SY/w=rw|$C|$SY/a=rr|$SY/b=ro|" \
+		"re-adding a present branch leaves the list alone"
+	$M none $SY/b $SY/b2 "" 8192 || bad "precondition: move a branch's mount"
+	brs_is "$SY/w=rw|$C|$SY/a=rr|$SY/b2=ro|" \
+		"a moved branch mount shows its new path"
+	checkfail "a branch's mount cannot be unmounted while in use" \
+		$M -u $SY/b2
+	$M aufs aufs $SY/u "del=$SY/a" 32 || bad "precondition: sysfs del"
+	brs_is "$SY/w=rw|$C|$SY/b2=ro|" \
+		"a removed branch leaves the list and the rest move up"
+	checkfail "no br file past the last branch" test -e $SD/br3
+	$M aufs aufs $SY/u "del=$SY/c d" 32
+	$M aufs aufs $SY/u "del=$SY/b2" 32
+	brs_is "$SY/w=rw|" "only br0 is left with no lower branch"
+	si2=$(si_of $U)
+	[ -n "$si2" ] && [ "$si2" != "$si" ] && [ -r /sys/fs/aufs/si_$si2/br0 ] \
+		&& ok "each mount has its own si folder" \
+		|| bad "each mount has its own si folder"
+	$M -u $SY/u
+	checkfail "umount removes the si folder" test -e $SD
+	for d in $SY/w $SY/a $SY/b2 "$SY/c d"; do $M -u "$d"; done
+	mkdir -p $SY/w2 $SY/run $SY/run2 $SY/u2
+	$M tmpfs tmpfs $SY/w2; $M tmpfs tmpfs $SY/run
+	mkdir $SY/run/l; $M tmpfs tmpfs $SY/run/l
+	$M aufs aufs $SY/u2 "br:$SY/w2=rw:$SY/run/l=ro" \
+		|| bad "precondition: sysfs detach union mount"
+	SD=/sys/fs/aufs/si_$(si_of $SY/u2)
+	$M none $SY/run $SY/run2 "" 20480 && $M -l $SY/run \
+		|| bad "precondition: copy and detach a branch's mount"
+	checkfail "a branch whose mount was detached is not shown as /" \
+		cat $SD/br1
+	mkdir $SY/run/l
+	checkfail "a detached branch is not shown at a path now holding another folder" \
+		cat $SD/br1
+	rmdir $SY/run/l
+	$M none $SY/run2 $SY/run "" 20480 \
+		|| bad "precondition: copy the branch's mount back"
+	[ "$(cat $SD/br1)" = "$SY/run/l=ro" ] \
+		&& ok "a detached branch shows its path again once a copy is there" \
+		|| bad "a detached branch shows its path again once a copy is there"
+	$M -u $SY/u2
+	for d in $SY/run/l $SY/run $SY/run2/l $SY/run2 $SY/w2; do $M -u $d; done
+
 	# A miscount here means a check was added/removed without updating
 	# TOTAL - fail loudly so the "N/TOTAL" numbering stays honest.
 	if [ "$N" != "$TOTAL" ]; then
@@ -918,8 +1198,8 @@ int main(int argc, char **argv)
 		perror("reboot");
 		return 1;
 	}
-	if (argc >= 3 && !strcmp(argv[1], "-u")) {	/* umount TGT */
-		if (umount2(argv[2], 0)) {
+	if (argc >= 3 && (!strcmp(argv[1], "-u") || !strcmp(argv[1], "-l"))) {
+		if (umount2(argv[2], argv[1][1] == 'l' ? MNT_DETACH : 0)) {
 			perror("umount");
 			return 1;
 		}
@@ -927,7 +1207,7 @@ int main(int argc, char **argv)
 	}
 	/* mnt TYPE SRC TGT [DATA] [FLAGS] */
 	if (argc < 4) {
-		fprintf(stderr, "usage: mnt TYPE SRC TGT [DATA] [FLAGS] | mnt -u TGT | mnt -o\n");
+		fprintf(stderr, "usage: mnt TYPE SRC TGT [DATA] [FLAGS] | mnt -u TGT | mnt -l TGT | mnt -o\n");
 		return 2;
 	}
 	{
@@ -1103,12 +1383,13 @@ host_main() {
 	# the identity checks fail for a reason that is not aufs-ng's.
 	"$KDIR/scripts/config" --file "$KDIR/.config" \
 		--enable TMPFS_XATTR \
+		--enable TMPFS_POSIX_ACL \
 		--enable UNICODE || exit
-	for t in python3 getfattr setfattr truncate fallocate chattr; do
+	for t in python3 getfattr setfattr setfacl getfacl truncate fallocate setpriv chattr; do
 		command -v "$t" >/dev/null && continue
 		echo "run-tests: the guest runs on this host's root (hostfs) and" >&2
 		echo "run-tests: needs $t for some checks." >&2
-		echo "run-tests: install python3, attr, util-linux and e2fsprogs." >&2
+		echo "run-tests: install python3, attr, acl, util-linux and e2fsprogs." >&2
 		exit 1
 	done
 	make -C "$KDIR" ARCH=um olddefconfig >/dev/null || exit

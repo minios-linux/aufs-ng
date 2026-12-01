@@ -1,3 +1,12 @@
+aufs-ng (0~git20261130.5df7879-0minios1) unstable; urgency=medium
+
+  * Sync with upstream 5df7879 for POSIX ACLs, sparse copy-up, branch
+    listings in sysfs, and fixes for hard links and inotify watches.
+  * Refresh the Linux 6.12 backport and ship sysfs.c in the DKMS sources.
+  * Use ext4 for the UML casefold checks when tmpfs lacks casefold support.
+
+ -- crims0n <crims0n@minios.dev>  Tue, 01 Dec 2026 18:07:32 +0300
+
 aufs-ng (0~git20261120.931e50b-0minios1) unstable; urgency=medium
 
   * Sync with upstream 931e50b; use its branch validation and pinned-
